@@ -135,6 +135,12 @@ pub async fn sync(match_id: &str) -> Result<MatchRow> {
         return Ok(m);
     }
     let chain = on_chain(match_id).await?;
+    // reading the chain took a while: work on the seats as they are now
+    let _seats = super::SEATS.lock().await;
+    let m = get_match(match_id).await?.ok_or_else(|| Error::not_found("No such match."))?;
+    if !matches!(m.status.as_str(), "waiting" | "funding") {
+        return Ok(m);
+    }
     let paid: Vec<String> = chain.players.iter().map(|a| format!("{a:#x}")).collect();
     let mut seats = seats_of(&m);
     let mut changed = false;

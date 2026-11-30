@@ -41,6 +41,9 @@ use crate::error::{Error, Result};
 pub use orvyn_arena as rules;
 
 pub const GAMES: &[&str] = &["ace", "kizuna"];
+/// Held while a lobby's seats are read, changed and written back, so two changes at once can't undo
+/// each other (the API runs as one instance).
+pub(crate) static SEATS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 /// Stakes people can pick, in dollars.
 pub const STAKES_USD: &[u32] = &[1, 2, 5, 10, 25, 50, 100];
 pub const HOUSE_FEE_BPS: u32 = 500;
@@ -604,7 +607,7 @@ pub async fn sweep_interrupted() -> Result<()> {
 async fn sweep_lobbies() -> Result<()> {
     let stale: Vec<String> = sqlx::query_scalar("select id from arena_matches where status = 'waiting' and token is null and created_at < now() - interval '30 minutes'").fetch_all(db()).await?;
     for id in stale {
-        cancel_match(&id, "Nobody joined.").await?;
+        lobby::expire(&id, "Nobody joined.").await?;
     }
     Ok(())
 }

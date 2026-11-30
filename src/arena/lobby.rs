@@ -109,6 +109,7 @@ pub async fn create_lobby(account: &str, o: LobbyOptions<'_>, cfg: &SeatConfig) 
 
 pub async fn join_lobby(id: &str, account: &str, cfg: &SeatConfig) -> Result<Value> {
     let p = require_player(account).await?;
+    let _seats = super::SEATS.lock().await;
     let m = get_match(id).await?.ok_or_else(|| Error::not_found("That lobby is gone."))?;
     let mut seats = seats_of(&m);
     if seats.iter().any(|s| s.account.as_deref() == Some(p.account_id.as_str())) {
@@ -138,6 +139,7 @@ async fn begin(id: &str) -> Result<MatchRow> {
 }
 
 pub async fn leave_lobby(id: &str, account: &str) -> Result<()> {
+    let _seats = super::SEATS.lock().await;
     let m = get_match(id).await?.ok_or_else(|| Error::not_found("That lobby is gone."))?;
     let mut seats = seats_of(&m);
     let Some(me) = seats.iter().find(|s| s.account.as_deref() == Some(account)).cloned() else { return Ok(()) };
@@ -165,6 +167,7 @@ pub async fn leave_lobby(id: &str, account: &str) -> Result<()> {
 
 /// The host starts a free race early, filling empty seats with bots.
 pub async fn start_lobby(id: &str, account: &str) -> Result<Value> {
+    let _seats = super::SEATS.lock().await;
     let m = get_match(id).await?.ok_or_else(|| Error::not_found("That lobby is gone."))?;
     if m.config["host"].as_str() != Some(account) {
         return Err(Error::forbidden("Only the host can start."));
@@ -204,7 +207,10 @@ pub async fn lobbies(game: &str) -> Result<Vec<Value>> {
 
 /// Play someone now: join an open quick lobby, or open one (Ace fills up with bots if nobody comes).
 pub async fn quick(account: &str, game: &str, cfg: &SeatConfig) -> Result<Value> {
+    // one at a time: two people looking at the same moment find each other
+    static FINDING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     super::game_ok(game)?;
+    let _finding = FINDING.lock().await;
     let p = require_player(account).await?;
     let open: Vec<MatchRow> = sqlx::query_as(
         "select * from arena_matches where game = $1 and status = 'waiting' and token is null and coalesce((config->>'quick')::boolean, false) and created_by <> $2 order by created_at limit 5",
@@ -235,8 +241,19 @@ pub async fn quick(account: &str, game: &str, cfg: &SeatConfig) -> Result<Value>
     create_lobby(account, o, cfg).await
 }
 
+/// Close a free lobby that's still waiting.
+pub async fn expire(id: &str, why: &str) -> Result<()> {
+    let _seats = super::SEATS.lock().await;
+    let m = get_match(id).await?.ok_or_else(|| Error::not_found("No such match."))?;
+    if m.token.is_none() && m.status == "waiting" {
+        cancel_match(id, why).await?;
+    }
+    Ok(())
+}
+
 /// Quick Ace lobbies start with bots after 20 seconds.
 pub async fn sweep_quick() -> Result<()> {
+    let _seats = super::SEATS.lock().await;
     let due: Vec<MatchRow> = sqlx::query_as(
         "select * from arena_matches where game = 'ace' and status = 'waiting' and token is null and coalesce((config->>'quick')::boolean, false) and created_at < now() - interval '20 seconds'",
     )
