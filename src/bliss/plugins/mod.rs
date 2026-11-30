@@ -7,6 +7,7 @@ pub mod chain;
 pub mod crafts;
 pub mod data;
 pub mod hiring;
+pub mod market;
 pub mod markets;
 pub mod network;
 pub mod orvynpay;
@@ -43,6 +44,7 @@ pub fn all() -> Vec<Arc<dyn Plugin>> {
         work::mail(),
         work::hire(),
         hiring::hire_agents(),
+        market::market(),
         work::game_studio(),
         data::dexscreener_plugin(),
         data::geckoterminal_plugin(),

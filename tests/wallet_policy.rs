@@ -24,6 +24,7 @@ fn setup() -> Value {
         ("ORVYN_SHIELDED_POOL", "0x6666666666666666666666666666666666666666"),
         ("ORVYN_RNG_CONTRACT", "0x7777777777777777777777777777777777777777"),
         ("ORVYN_JOBS_CONTRACT", "0x8888888888888888888888888888888888888888"),
+        ("ORVYN_MARKET_CONTRACT", "0x9999999999999999999999999999999999999999"),
     ] {
         // SAFETY: set once, before the policy config is read, in this test binary only.
         unsafe { std::env::set_var(k, val) };
@@ -262,4 +263,34 @@ async fn agents_can_pay_the_jobs_escrow() {
     // Approvals of the escrow: USDT yes (within the cap), another token no.
     assert!(rules::check_evm_transaction(&tx(usdt, approve_1Call { spender: escrow, amount: U256::from(25u64) * wei }.abi_encode(), U256::ZERO), &agent, None).await.is_ok());
     assert_eq!(refused(rules::check_evm_transaction(&tx(other, approve_1Call { spender: escrow, amount: wei }.abi_encode(), U256::ZERO), &agent, None).await), "the jobs escrow may only be approved for USDT or USDC");
+}
+
+/// The market escrow: an agent pays for its own work and goods, never for a titled asset.
+#[tokio::test]
+async fn market_deals() {
+    use orvyn_core::market::{IOrvynMarket, Terms};
+    let v = setup();
+    let agent = agent_of(&v);
+    let market: Address = "0x9999999999999999999999999999999999999999".parse().unwrap();
+    let usdt: Address = "0x55d398326f99059fF775485246999027B3197955".parse().unwrap();
+    let other: Address = "0x00000000000000000000000000000000000000aa".parse().unwrap();
+    let me: Address = agent.address.parse().unwrap();
+    let wei = U256::from(10u64).pow(U256::from(18));
+    let tx = |data: Vec<u8>, value: U256| TxRequest { chain_id: 56, to: Some(market), value, data: data.into(), ..Default::default() };
+    let fund = |buyer: Address, token: Address, kind: u8| {
+        let t = Terms { id: Default::default(), buyer, seller: other, verifier: Address::ZERO, token, amount: U256::from(25u64) * wei, kind, feeBps: 50, conditions: 0, deliverBy: 1, reviewPeriod: 1, termsHash: Default::default(), quoteExpires: 1 };
+        alloy::sol_types::SolCall::abi_encode(&IOrvynMarket::fundCall { t, quote: Default::default() })
+    };
+    let ok = rules::check_evm_transaction(&tx(fund(me, usdt, 1), U256::ZERO), &agent, None).await.unwrap();
+    assert_eq!(ok.spends.get("pay-usd"), Some(&U256::from(25_000_000u64)), "counted against the daily cap");
+    for (data, value, why) in [
+        (fund(me, usdt, 2), U256::ZERO, "titled asset"),
+        (fund(other, usdt, 1), U256::ZERO, "its own deals"),
+        (fund(me, other, 1), U256::ZERO, "USDT or USDC"),
+        (fund(me, usdt, 1), wei, "no BNB"),
+        (vec![1, 2, 3, 4], U256::ZERO, "isn't a market escrow call"),
+    ] {
+        let e = rules::check_evm_transaction(&tx(data, value), &agent, None).await.unwrap_err().message;
+        assert!(e.contains(why), "{e}");
+    }
 }

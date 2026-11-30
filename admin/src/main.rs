@@ -21,6 +21,7 @@ use anyhow::{bail, Result};
 
 const USAGE: &str = "orvyn-admin api-client <client-id> [--execute]
 orvyn-admin hold <agent id | handle> \"<reason>\" | --release
+orvyn-admin market-review [<post id> ok | <post id> no \"<reason>\"]
 orvyn-admin wallet-check <agent id | handle> | --new
 orvyn-admin privy-policy [--print]
 orvyn-admin grant-credits <email | 0x account> <usd>
@@ -45,6 +46,7 @@ async fn run() -> Result<()> {
     let arg = |i: usize| args.get(i).map(String::as_str);
     match arg(0) {
         Some("api-client") => ops::api_client(arg(1), args.iter().any(|a| a == "--execute")).await,
+        Some("market-review") => ops::market_review(arg(1), arg(2), arg(3)).await,
         Some("hold") => ops::hold(arg(1), arg(2)).await,
         Some("wallet-check") => ops::wallet_check(arg(1)).await,
         Some("privy-policy") => ops::privy_policy(args.iter().any(|a| a == "--print")).await,

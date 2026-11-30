@@ -155,6 +155,20 @@
       "when": 1796083200001,
       "tag": "0021_inference_default_model",
       "breakpoints": true
+    },
+    {
+      "idx": 22,
+      "version": "7",
+      "when": 1796169600000,
+      "tag": "0022_arena",
+      "breakpoints": true
+    },
+    {
+      "idx": 23,
+      "version": "7",
+      "when": 1796169600001,
+      "tag": "0023_market",
+      "breakpoints": true
     }
   ]
 }

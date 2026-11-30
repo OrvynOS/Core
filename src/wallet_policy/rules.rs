@@ -169,6 +169,9 @@ pub async fn check_evm_transaction(tx: &TxRequest, agent: &EvmAgent, grant: Opti
     if let Some(s) = orvynpay::check_orvynpay_transaction(&to, data, value, agent, &mut spends)? {
         return ok(s, spends);
     }
+    if let Some(s) = super::market::check_market_transaction(&to, data, value, agent, &mut spends)? {
+        return ok(s, spends);
+    }
     if let Some(s) = jobs::check_jobs_transaction(&to, data, value, agent, &mut spends)? {
         return ok(s, spends);
     }
@@ -213,6 +216,12 @@ pub async fn check_evm_transaction(tx: &TxRequest, agent: &EvmAgent, grant: Opti
                     return Err(refuse("approval above the daily USD cap"));
                 }
                 return ok(format!("approve {} of {to} for the registry", a.amount), spends);
+            }
+            if let Some(stable) = super::market::is_market_approval(&to, &spender) {
+                if !stable || usd_micros(a.amount) > c.daily_cap_pay_usd {
+                    return Err(refuse("the market escrow may only be approved for USDT or USDC, within the daily payment cap"));
+                }
+                return ok(format!("approve {} of {to} for the market escrow", a.amount), spends);
             }
             if let Some(stable) = jobs::is_jobs_approval(&to, &spender) {
                 if !stable {

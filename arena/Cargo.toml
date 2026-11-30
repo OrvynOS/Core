@@ -1,0 +1,20 @@
+[package]
+name = "orvyn-arena"
+version = "0.1.0"
+description = "Orvyn Arena: the rules of Ace (racing) and Kizuna (cards), deterministic, for the browser (WebAssembly) and the server."
+keywords = ["game", "racing", "tcg", "wasm", "deterministic"]
+categories = ["games", "wasm"]
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/OrvynOS/Core"
+
+[lib]
+name = "orvyn_arena"
+crate-type = ["rlib", "cdylib"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# Software sin/cos/atan2: the same bits on every machine, so a race replays identically in the
+# browser and on the server.
+libm = "0.2"

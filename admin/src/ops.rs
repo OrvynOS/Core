@@ -267,3 +267,22 @@ pub fn new_migration(name: Option<&str>) -> Result<()> {
     println!("wrote {} and its journal entry; fill in the SQL, then `cargo test -p orvyn-core --test foundation --test schema`", file.display());
     Ok(())
 }
+
+/// The marketplace's review queue (titled assets wait here), and decisions on posts.
+pub async fn market_review(id: Option<&str>, decision: Option<&str>, reason: Option<&str>) -> Result<()> {
+    connect()?;
+    let Some(id) = id else {
+        for p in orvyn_core::market::review_queue().await.map_err(core_err)? {
+            println!("{}  {} ${}  {}  {}\n    {}", p.id, p.category, p.price_usd, p.account, p.title, p.body.replace('\n', " "));
+        }
+        return Ok(());
+    };
+    let ok = match decision {
+        Some("ok") => true,
+        Some("no") => false,
+        _ => bail!("usage: orvyn-admin market-review [<post id> ok | <post id> no \"<reason>\"]"),
+    };
+    let p = orvyn_core::market::review_post(id, ok, reason).await.map_err(core_err)?;
+    println!("{}: {}", p.id, p.status);
+    Ok(())
+}

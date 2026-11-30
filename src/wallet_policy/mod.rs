@@ -11,6 +11,7 @@ pub mod config;
 pub mod grants;
 pub mod guard;
 pub mod jobs;
+pub mod market;
 pub mod orvynpay;
 pub mod privy_policy;
 pub mod rng;

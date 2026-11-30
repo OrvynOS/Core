@@ -5404,6 +5404,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "orvyn-arena"
+version = "0.1.0"
+dependencies = [
+ "libm",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "orvyn-core"
 version = "0.1.0"
 dependencies = [
@@ -5429,6 +5438,7 @@ dependencies = [
  "jsonwebtoken",
  "light-poseidon",
  "num-bigint 0.4.8",
+ "orvyn-arena",
  "orvyn-engine",
  "orvyn-mcp",
  "oxc",
