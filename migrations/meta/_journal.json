@@ -183,6 +183,13 @@
       "when": 1796169600003,
       "tag": "0025_agent_id_links",
       "breakpoints": true
+    },
+    {
+      "idx": 26,
+      "version": "7",
+      "when": 1796169600004,
+      "tag": "0026_agentic_signin",
+      "breakpoints": true
     }
   ]
 }

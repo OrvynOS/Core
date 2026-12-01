@@ -32,6 +32,8 @@ if (cmd === "auth signin") {
     out({ qrCodeId: process.env.FAKE_BAW_QR ?? "qr-ok", expireAt: String(Date.now() + 300000), urlForWeb: "https://app.binance.com/uni-qr/test", pairingCode: "a1b2c3" });
   }
 } else if (cmd === "auth verify") {
+  // waits for the owner, as the real one does
+  while (process.env.FAKE_BAW_WAIT && !fs.existsSync(process.env.FAKE_BAW_WAIT)) await new Promise((r) => setTimeout(r, 50));
   if (flag("qrCodeId") !== "qr-ok" || !session?.clientId) fail(10002004, "AUTH_REJECTED", "QR code does not exist or expired");
   save({ ...session, sessionId: "sess-1" });
   out({ status: "SUCCESS" });
@@ -42,6 +44,11 @@ if (cmd === "auth signin") {
   out({ status: signedIn() ? "CONNECTED" : "UNCONNECTED" });
 } else if (!signedIn()) {
   fail(10003000, "NOT_LOGGED_IN", "Not logged in");
+} else if (cmd === "wallet agent-id") {
+  if (process.env.FAKE_BAW_AGENT_ID === "down") fail(20003008, "AGENT_ID_UNAVAILABLE", "Agent ID service unavailable");
+  out(process.env.FAKE_BAW_AGENT_ID ? { claimed: true, handle: process.env.FAKE_BAW_AGENT_ID, agentId: `${process.env.FAKE_BAW_AGENT_ID}.ai` } : { claimed: false });
+} else if (cmd === "wallet address" && process.env.FAKE_BAW_ADDRESS) {
+  out({ addresses: [{ binanceChainId: "56", chainName: "BSC", address: process.env.FAKE_BAW_ADDRESS }, { binanceChainId: "CT_501", chainName: "Solana", address: "So1aaa" }] });
 } else if (cmd === "wallet address") {
   out([{ binanceChainId: "56", simpleName: "BSC", address: "0x00000000000000000000000000000000000000aa" }, { binanceChainId: "CT_501", simpleName: "Solana", address: "So1aaa" }]);
 } else if (cmd === "wallet settings") {

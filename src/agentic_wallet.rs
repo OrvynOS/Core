@@ -138,10 +138,22 @@ pub async fn run(agent_id: &str, args: &[&str], timeout: Duration) -> Result<Ans
         None => None,
     };
 
+    let (after, answer) = exec(&instance, before.as_deref(), args, timeout).await?;
+    // Keep whatever the session became (signing in writes it; signing out removes it).
+    if after != before {
+        let enc = after.as_deref().map(|s| encrypt_secret(s, &session_aad(agent_id), SecretKind::AiKey)).transpose()?;
+        sqlx::query("update binance_wallet_sessions set session_encrypted = $2, updated_at = now() where agent_id = $1").bind(agent_id).bind(enc).execute(db()).await?;
+    }
+    answer
+}
+
+/// Run `baw <args> --json` with this instance and session, in a private directory that's removed
+/// after. Returns what the session became, and the answer.
+async fn exec(instance: &str, before: Option<&str>, args: &[&str], timeout: Duration) -> Result<(Option<String>, Result<Answer>)> {
     let dir = TempDir(std::env::temp_dir().join(format!("orvyn-baw-{}", hex::encode(rand::random::<[u8; 12]>()))));
     create_private_dir(&dir.0)?;
     let file = dir.0.join("session.json");
-    if let Some(s) = &before {
+    if let Some(s) = before {
         write_private(&file, s)?;
     }
 
@@ -149,7 +161,7 @@ pub async fn run(agent_id: &str, args: &[&str], timeout: Duration) -> Result<Ans
     cmd.args(args)
         .arg("--json")
         .env("BINANCE_BAW_DIR", &dir.0)
-        .env("BINANCE_INSTANCE_ID", &instance)
+        .env("BINANCE_INSTANCE_ID", instance)
         .env("NO_COLOR", "1")
         .stdin(std::process::Stdio::null())
         .kill_on_drop(true);
@@ -160,18 +172,33 @@ pub async fn run(agent_id: &str, args: &[&str], timeout: Duration) -> Result<Ans
         Ok(Ok(o)) => o,
     };
 
-    // Keep whatever the session became (signing in writes it; signing out removes it).
     let after = std::fs::read_to_string(&file).ok();
-    if after != before {
-        let enc = after.as_deref().map(|s| encrypt_secret(s, &session_aad(agent_id), SecretKind::AiKey)).transpose()?;
-        sqlx::query("update binance_wallet_sessions set session_encrypted = $2, updated_at = now() where agent_id = $1").bind(agent_id).bind(enc).execute(db()).await?;
-    }
-
     let stdout = String::from_utf8_lossy(&output.stdout);
-    parse_envelope(&stdout).ok_or_else(|| {
+    let answer = parse_envelope(&stdout).ok_or_else(|| {
         let stderr = String::from_utf8_lossy(&output.stderr);
         Error::unavailable(format!("Binance Agentic Wallet gave no answer{}", if stderr.trim().is_empty() { String::new() } else { format!(": {}", crate::http::clip(stderr.trim(), 200)) }))
-    })
+    });
+    Ok((after, answer))
+}
+
+/// A sign-in for one short task (`agent_id_signin`): its session is only ever here, in memory.
+pub(crate) struct Visit {
+    instance: String,
+    session: Option<String>,
+}
+
+impl Visit {
+    pub(crate) fn new() -> Self {
+        Self { instance: hex::encode(rand::random::<[u8; 32]>()), session: None }
+    }
+    pub(crate) async fn run(&mut self, args: &[&str], timeout: Duration) -> Result<Answer> {
+        let (after, answer) = exec(&self.instance, self.session.as_deref(), args, timeout).await?;
+        self.session = after;
+        answer
+    }
+    pub(crate) fn signed_out(&self) -> bool {
+        self.session.is_none()
+    }
 }
 
 fn create_private_dir(path: &std::path::Path) -> Result<()> {
@@ -242,7 +269,7 @@ async fn check_owner(account_id: &str, agent: &Agent) -> Result<()> {
     Ok(())
 }
 
-fn ms_time(v: &Value) -> Option<DateTime<Utc>> {
+pub(crate) fn ms_time(v: &Value) -> Option<DateTime<Utc>> {
     let ms = v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse().ok()))?;
     DateTime::from_timestamp_millis(ms)
 }
