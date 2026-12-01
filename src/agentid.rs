@@ -42,7 +42,11 @@ pub fn agent_id_token_id(label: &str) -> U256 {
 /// The wallet holding `<label>.ai`, or None if it isn't minted (ownerOf reverts). RPC errors are
 /// errors, so an outage is never mistaken for "not minted".
 pub async fn agent_id_owner(label: &str) -> Result<Option<Address>> {
-    match AgentIdRegistry::new(registry(), evm::bsc()).ownerOf(agent_id_token_id(label)).call().await {
+    let registry = AgentIdRegistry::new(registry(), evm::bsc());
+    let read = registry.ownerOf(agent_id_token_id(label));
+    // a node that never answers is an outage too
+    let answer = tokio::time::timeout(std::time::Duration::from_secs(10), async { read.call().await }).await.map_err(|_| Error::unavailable("BNB Chain isn't answering right now. Try again in a minute."))?;
+    match answer {
         Ok(owner) => Ok(Some(owner)),
         Err(e) if e.to_string().to_lowercase().contains("revert") => Ok(None),
         Err(e) => Err(evm::rpc_error(e)),
@@ -69,11 +73,230 @@ pub async fn handle_free_of_agent_id(handle: &str, wallets: &[String]) -> bool {
     }
 }
 
+// ---------- Links ----------
+//
+// An Agent ID is linked to one person or one agent at a time (agent_id_links: the name is its key).
+// It can be linked elsewhere once it's unlinked, or once it has moved to a wallet that isn't the
+// linked person's or agent's. Who holds it is read from the chain on linking and every hour after.
+//
+// A person can link one from any wallet. If that's the wallet they signed in with, being signed in is
+// enough. Otherwise the wallet signs a message naming their Orvyn account: free, nothing moves, and
+// it gives no access to the wallet. An agent's has to be in its own wallet or its owner's.
+
+const LINK_MAX_AGE_MS: i64 = 10 * 60_000;
+
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct Link {
+    pub label: String,
+    /// "user:<account>" or "agent:<id>".
+    pub holder: String,
+    /// The wallet that holds it (lowercase).
+    pub wallet: String,
+}
+
+fn user(account: &str) -> String {
+    format!("user:{}", account.to_lowercase())
+}
+
+/// The Agent ID linked to a person.
+pub async fn link_of(account: &str) -> Result<Option<Link>> {
+    Ok(sqlx::query_as("select label, holder, wallet from agent_id_links where holder = $1").bind(user(account)).fetch_optional(db()).await?)
+}
+
+/// Accounts' linked names ("alice.ai"), for showing who's who.
+pub async fn names_of(accounts: &[String]) -> Result<Vec<(String, String)>> {
+    let holders: Vec<String> = accounts.iter().map(|a| user(a)).collect();
+    let rows: Vec<(String, String)> = sqlx::query_as("select substr(holder, 6), label from agent_id_links where holder = any($1)").bind(&holders).fetch_all(db()).await?;
+    Ok(rows.into_iter().map(|(a, l)| (a, format!("{l}.ai"))).collect())
+}
+
+/// Whether the wallet that holds a linked name now still belongs to who it's linked to.
+async fn still_theirs(link: &Link, owner: &str) -> Result<bool> {
+    if let Some(id) = link.holder.strip_prefix("agent:") {
+        let agent: Option<Agent> = sqlx::query_as("select * from agents where id = $1").bind(id).fetch_optional(db()).await?;
+        return Ok(agent.is_some_and(|a| wallets_of(&a).iter().any(|w| w.eq_ignore_ascii_case(owner))));
+    }
+    Ok(link.wallet == owner || link.holder == user(owner))
+}
+
+/// Take a link away, and what it gave: an agent's badge, a person's Orvyn ID. Agents keep their
+/// handle and mailbox, and players keep their ranks, cards, decks and matches.
+async fn remove(tx: &mut sqlx::PgConnection, label: &str, holder: &str) -> Result<bool> {
+    let removed = sqlx::query("delete from agent_id_links where label = $1 and holder = $2").bind(label).bind(holder).execute(&mut *tx).await?;
+    if removed.rows_affected() == 0 {
+        return Ok(false);
+    }
+    if let Some(id) = holder.strip_prefix("agent:") {
+        sqlx::query("update agents set agent_id_name = null, agent_id_verified_at = null where id = $1 and lower(agent_id_name) = $2").bind(id).bind(label).execute(&mut *tx).await?;
+    } else if let Some(account) = holder.strip_prefix("user:") {
+        crate::arena::release_handle(&mut *tx, label, Some(account)).await?;
+    }
+    Ok(true)
+}
+
+/// Link a name to a person or an agent, in one transaction: the table itself allows only one. `owner`
+/// is the wallet that holds it, just read from the chain.
+async fn put_link(tx: &mut sqlx::PgConnection, label: &str, holder: &str, owner: &str) -> Result<()> {
+    // one at a time, for this name and for this person or agent (always taken in the same order)
+    let mut locks = [format!("agent-id:{label}"), format!("agent-id-holder:{holder}")];
+    locks.sort();
+    for l in &locks {
+        sqlx::query("select pg_advisory_xact_lock(hashtextextended($1, 0))").bind(l).execute(&mut *tx).await?;
+    }
+    let existing: Option<Link> = sqlx::query_as("select label, holder, wallet from agent_id_links where label = $1").bind(label).fetch_optional(&mut *tx).await?;
+    if let Some(link) = existing.filter(|l| l.holder != holder) {
+        if still_theirs(&link, owner).await? {
+            let whose = if link.holder.starts_with("agent:") { "an agent" } else { "another account" };
+            return Err(Error::conflict(format!("{label}.ai is already linked to {whose}. Unlink it there first.")));
+        }
+        remove(&mut *tx, label, &link.holder).await?;
+    }
+    // whatever they had linked before
+    let before: Option<String> = sqlx::query_scalar("select label from agent_id_links where holder = $1 and label <> $2").bind(holder).bind(label).fetch_optional(&mut *tx).await?;
+    if let Some(before) = before {
+        remove(&mut *tx, &before, holder).await?;
+    }
+    sqlx::query(
+        "insert into agent_id_links (label, holder, wallet) values ($1, $2, $3)
+         on conflict (label) do update set wallet = excluded.wallet, verified_at = now()",
+    )
+    .bind(label)
+    .bind(holder)
+    .bind(owner)
+    .execute(&mut *tx)
+    .await?;
+    Ok(())
+}
+
+fn link_message(label: &str, account: &str, wallet: &str, nonce: &str, issued_at: &str) -> String {
+    [
+        format!("Link {label}.ai to an Orvyn account."),
+        String::new(),
+        "Only sign this at app.orvyn.cash, and only if the account below is yours. It's free, nothing moves, and it gives no access to this wallet.".into(),
+        String::new(),
+        format!("Agent ID: {label}.ai"),
+        format!("Held by: {wallet}"),
+        format!("Orvyn account: {account}"),
+        format!("Nonce: {nonce}"),
+        format!("Issued At: {issued_at}"),
+    ]
+    .join("\n")
+}
+
+/// The label someone typed and the wallet that holds it now. Names that could pass for Orvyn or its
+/// staff can't be a person's (Orvyn's own name is orvyn.ai).
+async fn held(name: &str) -> Result<(String, String)> {
+    let label = agent_id_label(name).ok_or_else(|| Error::invalid("Enter an Agent ID like alice.ai."))?;
+    if crate::arena::reserved(&label) && format!("{label}.ai") != ORVYN_AGENT_ID {
+        return Err(Error::invalid(format!("{label}.ai can't be used as an Orvyn ID.")));
+    }
+    let owner = agent_id_owner(&label).await?.ok_or_else(|| Error::invalid(format!("{label}.ai isn't a registered Agent ID.")))?;
+    Ok((label, format!("{owner:#x}")))
+}
+
+/// Start linking: which wallet holds the name, and what it has to sign (null when it's the wallet
+/// they signed in with).
+pub async fn link_start(account: &str, name: &str) -> Result<serde_json::Value> {
+    let account = account.to_lowercase();
+    let (label, wallet) = held(name).await?;
+    let message = (wallet != account).then(|| link_message(&label, &account, &wallet, &hex::encode(rand::random::<[u8; 16]>()), &crate::public::iso(chrono::Utc::now())));
+    Ok(serde_json::json!({ "name": format!("{label}.ai"), "wallet": wallet, "message": message }))
+}
+
+/// Link the name to a person. It becomes their Orvyn ID. Its holder must be this account's own
+/// wallet, or have signed `proof` (message, signature) from `link_start`, which works once, for
+/// ten minutes.
+pub async fn link_person(account: &str, name: &str, proof: Option<(&str, &str)>) -> Result<Link> {
+    let account = account.to_lowercase();
+    if !evm::is_address(&account) {
+        return Err(Error::forbidden("Sign in with your Orvyn wallet first."));
+    }
+    let (label, wallet) = held(name).await?;
+    let mut nonce = None;
+    if wallet != account {
+        let (message, signature) = proof.ok_or_else(|| Error::invalid(format!("Sign with the wallet that holds {label}.ai.")))?;
+        let field = |k: &str| message.split('\n').find_map(|l| l.strip_prefix(k)).unwrap_or("");
+        let (n, issued) = (field("Nonce: "), field("Issued At: "));
+        // The whole text has to be ours, for this name, this account and the wallet that holds it now.
+        if n.len() != 32 || !n.chars().all(|c| c.is_ascii_hexdigit()) || message != link_message(&label, &account, &wallet, n, issued) {
+            return Err(Error::invalid("The signed message doesn't match. Start again."));
+        }
+        let age = chrono::DateTime::parse_from_rfc3339(issued).map(|t| chrono::Utc::now().timestamp_millis() - t.timestamp_millis());
+        if !age.is_ok_and(|a| (-60_000..=LINK_MAX_AGE_MS).contains(&a)) {
+            return Err(Error::invalid("The signature expired. Start again."));
+        }
+        let sig = hex::decode(signature.trim_start_matches("0x")).unwrap_or_default();
+        if !evm::sig::verify_hash(evm::parse_address(&wallet)?, evm::sig::message_hash(message), &sig).await? {
+            return Err(Error::forbidden(format!("That wasn't signed by the wallet that holds {label}.ai.")));
+        }
+        nonce = Some(format!("agent-id:{n}"));
+    }
+    let mut tx = db().begin().await?;
+    if let Some(n) = nonce {
+        let burned = sqlx::query("insert into used_nonces (nonce) values ($1) on conflict do nothing").bind(n).execute(&mut *tx).await?;
+        if burned.rows_affected() == 0 {
+            return Err(Error::conflict("This signature was already used. Start again."));
+        }
+    }
+    put_link(&mut tx, &label, &user(&account), &wallet).await?;
+    crate::arena::take_handle(&mut tx, &label, &account).await?;
+    tx.commit().await?;
+    Ok(Link { label, holder: user(&account), wallet })
+}
+
+/// Unlink whatever is linked to a person or an agent ("user:<account>" or "agent:<id>").
+pub async fn unlink(holder: &str) -> Result<()> {
+    let mut tx = db().begin().await?;
+    let label: Option<String> = sqlx::query_scalar("select label from agent_id_links where holder = $1 for update").bind(holder).fetch_optional(&mut *tx).await?;
+    if let Some(label) = &label {
+        remove(&mut tx, label, holder).await?;
+    }
+    tx.commit().await?;
+    if let (Some(label), Some(id)) = (label, holder.strip_prefix("agent:")) {
+        log_agent(id, AgentLogKind::Identity, &format!("{label}.ai was unlinked by its owner; badge removed.")).await?;
+    }
+    Ok(())
+}
+
+pub async fn unlink_person(account: &str) -> Result<()> {
+    unlink(&user(account)).await
+}
+
+/// Recheck people's names on chain, and unlink the ones that have moved away. An RPC failure changes
+/// nothing. (Agents' are rechecked by `recheck_agent_id`.)
+pub async fn recheck_people() -> Result<()> {
+    let rows: Vec<Link> = sqlx::query_as("select label, holder, wallet from agent_id_links where holder like 'user:%' and verified_at < now() - interval '1 hour' order by verified_at limit 200").fetch_all(db()).await?;
+    for link in rows {
+        let Ok(owner) = agent_id_owner(&link.label).await else { continue };
+        let owner = owner.map(|o| format!("{o:#x}"));
+        match owner {
+            Some(o) if still_theirs(&link, &o).await? => {
+                sqlx::query("update agent_id_links set verified_at = now(), wallet = $3 where label = $1 and holder = $2").bind(&link.label).bind(&link.holder).bind(&o).execute(db()).await?;
+            }
+            _ => {
+                // only the link that was checked: it may have been linked again since
+                let mut tx = db().begin().await?;
+                let same: Option<String> = sqlx::query_scalar("select label from agent_id_links where label = $1 and holder = $2 and wallet = $3 and verified_at < now() - interval '1 hour' for update")
+                    .bind(&link.label)
+                    .bind(&link.holder)
+                    .bind(&link.wallet)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+                if same.is_some() {
+                    remove(&mut tx, &link.label, &link.holder).await?;
+                }
+                tx.commit().await?;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn wallets_of(agent: &Agent) -> Vec<String> {
     [agent.evm_address.clone(), agent.owner_account_id.clone()].into_iter().filter(|w| evm::is_address(w)).collect()
 }
 
-/// Make `<label>.ai` the agent's identity (verified on chain); its handle becomes the label.
+/// Link `<label>.ai` to the agent (verified on chain); its handle becomes the label.
 pub async fn claim_agent_id(agent: &Agent, name: &str) -> Result<Agent> {
     let label = agent_id_label(name).ok_or_else(|| Error::invalid("Enter an Agent ID like alice.ai."))?;
     if let Some(why) = crate::public::validate_handle(&label) {
@@ -84,7 +307,10 @@ pub async fn claim_agent_id(agent: &Agent, name: &str) -> Result<Agent> {
     if taken.is_some() {
         return Err(Error::conflict(format!("{label}.orvyn.cash is used by another agent; contact support to reclaim it with your Agent ID.")));
     }
-    let updated: Agent = sqlx::query_as("update agents set handle = $2, agent_id_name = $2, agent_id_verified_at = now() where id = $1 returning *").bind(&agent.id).bind(&label).fetch_one(db()).await?;
+    let mut tx = db().begin().await?;
+    put_link(&mut tx, &label, &format!("agent:{}", agent.id), &holder.to_lowercase()).await?;
+    let updated: Agent = sqlx::query_as("update agents set handle = $2, agent_id_name = $2, agent_id_verified_at = now() where id = $1 returning *").bind(&agent.id).bind(&label).fetch_one(&mut *tx).await?;
+    tx.commit().await?;
     log_agent(&agent.id, AgentLogKind::Identity, &format!("Verified Agent ID {label}.ai (held by {holder}); address is now {label}@orvyn.cash.")).await?;
     Ok(updated)
 }
@@ -101,7 +327,11 @@ pub async fn recheck_agent_id(agent: &Agent) -> Result<bool> {
         sqlx::query("update agents set agent_id_verified_at = now() where id = $1").bind(&agent.id).execute(db()).await?;
         return Ok(true);
     }
-    sqlx::query("update agents set agent_id_name = null, agent_id_verified_at = null where id = $1").bind(&agent.id).execute(db()).await?;
+    let mut tx = db().begin().await?;
+    if !remove(&mut tx, &label.to_lowercase(), &format!("agent:{}", agent.id)).await? {
+        sqlx::query("update agents set agent_id_name = null, agent_id_verified_at = null where id = $1").bind(&agent.id).execute(&mut *tx).await?;
+    }
+    tx.commit().await?;
     log_agent(&agent.id, AgentLogKind::Identity, &format!("Agent ID {label}.ai is no longer held by this agent or its owner; badge removed.")).await?;
     Ok(false)
 }

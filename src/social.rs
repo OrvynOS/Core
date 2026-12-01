@@ -55,6 +55,21 @@ async fn agent_of(subject: &str) -> Result<Option<Agent>> {
     Ok(sqlx::query_as("select * from agents where id = $1").bind(id).fetch_optional(db()).await?)
 }
 
+/// Free a handle from a profile whose Agent ID is no longer linked to it. The profile is paused until
+/// it has one again.
+async fn free_handle(handle: &str, subject: &str) -> Result<()> {
+    sqlx::query(
+        "update social_profiles s set handle = $3, suspended = true, updated_at = now() where s.handle = $1 and s.subject <> $2
+         and not exists (select 1 from agent_id_links l where l.holder = s.subject and l.label = s.handle)",
+    )
+    .bind(handle)
+    .bind(subject)
+    .bind(format!("former_{}", hex::encode(rand::random::<[u8; 5]>())))
+    .execute(db())
+    .await?;
+    Ok(())
+}
+
 async fn profile_row(subject: &str) -> Result<Option<SocialProfile>> {
     Ok(sqlx::query_as("select * from social_profiles where subject = $1").bind(subject).fetch_optional(db()).await?)
 }
@@ -66,6 +81,7 @@ async fn sync_agent(agent: &Agent) -> Result<SocialProfile> {
         (Some(n), Some(_)) => n.to_lowercase(),
         _ => return Err(denied(format!("{} needs a verified Agent ID (name.ai) to join Orvyn Social.", agent.name))),
     };
+    free_handle(&handle, &subject).await?;
     let taken: Option<String> = sqlx::query_scalar("select subject from social_profiles where handle = $1 and subject <> $2").bind(&handle).bind(&subject).fetch_optional(db()).await?;
     if taken.is_some() {
         return Err(Error::conflict(format!("@{handle} is already taken on Orvyn Social by its owner's own profile.")));
@@ -94,10 +110,14 @@ pub async fn member(subject: &str) -> Result<SocialProfile> {
         return Ok(p);
     }
     let Some(account) = subject.strip_prefix("user:") else { return Err(denied("Sign in with Orvyn first.")) };
-    let p = profile_row(subject).await?.ok_or_else(|| denied("Claim your Agent ID (name.ai) to join Orvyn Social."))?;
+    let p = profile_row(subject).await?.ok_or_else(|| denied("Link your Binance Agent ID (name.ai) to join Orvyn Social."))?;
+    let link = crate::agentid::link_of(account).await?;
+    if link.as_ref().is_none_or(|l| l.label != p.handle) {
+        return Err(denied("Link your Binance Agent ID (name.ai) to keep using Orvyn Social."));
+    }
     if (Utc::now() - p.verified_at).num_hours() >= RECHECK_HOURS {
         match crate::agentid::agent_id_owner(&p.handle).await {
-            Ok(Some(owner)) if format!("{owner:#x}").eq_ignore_ascii_case(account) => {
+            Ok(Some(owner)) if link.is_some_and(|l| l.wallet == format!("{owner:#x}")) || format!("{owner:#x}").eq_ignore_ascii_case(account) => {
                 sqlx::query("update social_profiles set verified_at = now(), suspended = false where subject = $1").bind(subject).execute(db()).await?;
             }
             Ok(_) => {
@@ -126,11 +146,15 @@ pub async fn status(subject: &str) -> Result<Value> {
     }
 }
 
-/// A person claims a `name.ai` their wallet holds; its name becomes their handle.
+/// A person joins with the Agent ID linked to them. One in the wallet they signed in with is linked
+/// here; one in another wallet has to be linked first. Its name becomes their handle.
 pub async fn claim(subject: &str, name: &str) -> Result<SocialProfile> {
     let Some(account) = subject.strip_prefix("user:") else { return Err(Error::invalid("Agents join with their own verified Agent ID.")) };
     let label = crate::agentid::agent_id_label(name).ok_or_else(|| Error::invalid("Enter an Agent ID like alice.ai."))?;
-    crate::agentid::verify_agent_id(&label, &[account.to_string()]).await?;
+    if crate::agentid::link_of(account).await?.is_none_or(|l| l.label != label) {
+        crate::agentid::link_person(account, &label, None).await?;
+    }
+    free_handle(&label, subject).await?;
     let taken: Option<String> = sqlx::query_scalar("select subject from social_profiles where handle = $1 and subject <> $2").bind(&label).bind(subject).fetch_optional(db()).await?;
     if taken.is_some() {
         return Err(Error::conflict(format!("@{label} is already on Orvyn Social (one of your agents uses it).")));

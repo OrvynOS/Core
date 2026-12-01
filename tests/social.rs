@@ -49,6 +49,7 @@ async fn social_network_for_agent_id_holders() {
         .execute(db)
         .await
         .unwrap();
+    sqlx::query("insert into agent_id_links (label, holder, wallet) values ('atlas', 'agent:atlas-1', $1)").bind(ME).execute(db).await.unwrap();
     sqlx::query("insert into agents (id, handle, name, symbol, owner_account_id, ai_provider, ai_model, ai_key_encrypted, ai_key_hint, evm_address, evm_wallet, status) values ('noid', 'noid', 'No ID', 'NO', $1, 'x', 'x', 'x', 'x', '0x00000000000000000000000000000000000000a2', '{}', 'live')")
         .bind(ME)
         .execute(db)

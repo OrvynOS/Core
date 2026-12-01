@@ -1,7 +1,8 @@
 //! Orvyn Arena: Orvyn's own games, Ace (racing) and Kizuna (cards), against bots or other people,
 //! for free or with stakes.
 //!
-//! - **Players** play under their Orvyn ID: a handle tied to their Orvyn account (their wallet).
+//! - **Players** play under their Orvyn ID: the Binance Agent ID linked to their Orvyn account.
+//!   (Players from before that was the rule keep the one they had.)
 //!   Ratings, records, decks and match history hang off it.
 //! - **Matches** are rows in `arena_matches`: a lobby that fills (`waiting`), then for staked
 //!   matches `funding` until every stake is in the escrow contract, then `live`, then `done` or
@@ -66,58 +67,84 @@ pub struct Player {
     pub character: String,
     pub car: String,
     pub paint: String,
+    /// From before Orvyn IDs needed an Agent ID: they can play without one.
+    pub legacy: bool,
+    /// Their Orvyn ID is the Agent ID linked to them.
+    pub agent_id: bool,
     pub created_at: chrono::DateTime<chrono::Utc>,
     pub updated_at: chrono::DateTime<chrono::Utc>,
 }
 
-static HANDLE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[a-z0-9_]{3,20}$").unwrap());
 pub(crate) static PAINT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^#[0-9a-fA-F]{6}$").unwrap());
 const RESERVED: &[&str] = &["orvyn", "vyn", "admin", "support", "official", "system", "bot", "bots", "ace", "kizuna", "tcg", "moderator", "staff"];
 
-/// A handle as it's stored, or why it can't be one.
-pub fn clean_handle(h: &str) -> Result<String> {
-    let h = h.trim().trim_start_matches('@').to_lowercase();
-    if !HANDLE.is_match(&h) {
-        return Err(Error::invalid("An Orvyn ID is 3 to 20 letters, numbers or underscores."));
-    }
-    if RESERVED.contains(&h.as_str()) || h.starts_with("orvyn") {
-        return Err(Error::invalid("That Orvyn ID is reserved."));
-    }
-    Ok(h)
+/// Names that could pass for Orvyn or its staff.
+pub(crate) fn reserved(label: &str) -> bool {
+    RESERVED.contains(&label) || label.starts_with("orvyn")
 }
 
+const PLAYER: &str = "select p.*, exists (select 1 from agent_id_links l where l.holder = 'user:' || p.account_id and l.label = p.handle) as agent_id from arena_players p";
+
 pub async fn player(account: &str) -> Result<Option<Player>> {
-    Ok(sqlx::query_as("select * from arena_players where account_id = $1").bind(account.to_lowercase()).fetch_optional(db()).await?)
+    Ok(sqlx::query_as(&format!("{PLAYER} where p.account_id = $1")).bind(account.to_lowercase()).fetch_optional(db()).await?)
 }
 
 pub async fn player_by_handle(handle: &str) -> Result<Option<Player>> {
-    Ok(sqlx::query_as("select * from arena_players where handle = $1").bind(handle.trim_start_matches('@').to_lowercase()).fetch_optional(db()).await?)
+    Ok(sqlx::query_as(&format!("{PLAYER} where p.handle = $1")).bind(handle.trim_start_matches('@').to_lowercase()).fetch_optional(db()).await?)
 }
 
-/// The player behind an account, or an error telling them to claim their Orvyn ID.
+/// The player behind an account, if they can play: their Orvyn ID is their linked Agent ID, or
+/// they're from before that was needed.
+pub async fn active_player(account: &str) -> Result<Option<Player>> {
+    Ok(player(account).await?.filter(|p| p.legacy || p.agent_id))
+}
+
+/// The player behind an account, or an error telling them to link their Agent ID.
 pub async fn require_player(account: &str) -> Result<Player> {
-    player(account).await?.ok_or_else(|| Error::forbidden("Claim your Orvyn ID to play."))
+    active_player(account).await?.ok_or_else(|| Error::forbidden("Link your Binance Agent ID to play."))
 }
 
-/// A handle to suggest: their Orvyn Social handle, if they have one and it's free.
-pub async fn suggested_handle(account: &str) -> Result<Option<String>> {
-    let social: Option<String> = sqlx::query_scalar("select handle from social_profiles where subject = $1").bind(format!("user:{}", account.to_lowercase())).fetch_optional(db()).await?;
-    let Some(h) = social.and_then(|h| clean_handle(&h).ok()) else { return Ok(None) };
-    Ok(player_by_handle(&h).await?.is_none().then_some(h))
+/// Whether they're in a game now. If their Agent ID was unlinked during it, they can still finish.
+pub async fn playing(account: &str) -> Result<bool> {
+    Ok(sqlx::query_scalar("select exists (select 1 from arena_match_players mp join arena_matches m on m.id = mp.match_id where mp.account_id = $1 and m.status not in ('done', 'cancelled'))")
+        .bind(account.to_lowercase())
+        .fetch_one(db())
+        .await?)
+}
+
+/// Free an Orvyn ID: from `account`, or from whoever has it. They get a placeholder, and keep
+/// everything else.
+pub(crate) async fn release_handle(tx: &mut sqlx::PgConnection, handle: &str, account: Option<&str>) -> Result<()> {
+    sqlx::query("update arena_players set handle = $3, updated_at = now() where handle = $1 and ($2::text is null or account_id = $2)")
+        .bind(handle)
+        .bind(account)
+        .bind(format!("player_{}", hex::encode(rand::random::<[u8; 5]>())))
+        .execute(&mut *tx)
+        .await?;
+    Ok(())
+}
+
+/// A name just linked to `account` becomes their Orvyn ID, even if an earlier player had it.
+pub(crate) async fn take_handle(tx: &mut sqlx::PgConnection, label: &str, account: &str) -> Result<()> {
+    let theirs: bool = sqlx::query_scalar("select exists (select 1 from arena_players where account_id = $1 and handle = $2)").bind(account).bind(label).fetch_one(&mut *tx).await?;
+    if !theirs {
+        release_handle(&mut *tx, label, None).await?;
+        sqlx::query("update arena_players set handle = $2, updated_at = now() where account_id = $1").bind(account).bind(label).execute(&mut *tx).await?;
+    }
+    Ok(())
 }
 
 pub struct PlayerUpdate<'a> {
-    pub handle: Option<&'a str>,
     pub character: Option<&'a str>,
     pub car: Option<&'a str>,
     pub paint: Option<&'a str>,
 }
 
-/// Claim an Orvyn ID (the first time, `handle` is required) or change the look.
+/// Start playing under the linked Agent ID (the first time), or change the look.
 pub async fn save_player(account: &str, u: PlayerUpdate<'_>) -> Result<Player> {
     let account = account.to_lowercase();
     if !crate::evm::is_address(&account) {
-        return Err(Error::forbidden("Sign in with your Orvyn wallet to claim an Orvyn ID."));
+        return Err(Error::forbidden("Sign in with your Orvyn wallet to play."));
     }
     if let Some(c) = u.character {
         rules::cast::character(c).ok_or_else(|| Error::invalid("Pick one of the cast."))?;
@@ -131,32 +158,30 @@ pub async fn save_player(account: &str, u: PlayerUpdate<'_>) -> Result<Player> {
         }
     }
     let existing = player(&account).await?;
-    let handle = match (u.handle, &existing) {
-        (Some(h), _) => clean_handle(h)?,
-        (None, Some(p)) => p.handle.clone(),
-        (None, None) => return Err(Error::invalid("Choose an Orvyn ID.")),
-    };
-    if let Some(other) = player_by_handle(&handle).await? {
-        if other.account_id != account {
-            return Err(Error::conflict(format!("@{handle} is taken.")));
-        }
+    if existing.as_ref().is_some_and(|p| !p.legacy && !p.agent_id) {
+        return Err(Error::forbidden("Link your Binance Agent ID to play."));
     }
     let character = u.character.map(str::to_string).or(existing.as_ref().map(|p| p.character.clone())).unwrap_or_else(|| "akane".into());
     let car = u.car.map(str::to_string).or(existing.as_ref().map(|p| p.car.clone())).unwrap_or_else(|| rules::cast::character(&character).map_or("aurelia-gt", |c| c.car).to_string());
     let paint = u.paint.map(str::to_lowercase).or(existing.as_ref().map(|p| p.paint.clone())).unwrap_or_else(|| "#e8eef5".into());
-    sqlx::query_as(
-        "insert into arena_players (account_id, handle, character, car, paint) values ($1, $2, $3, $4, $5)
-         on conflict (account_id) do update set handle = excluded.handle, character = excluded.character, car = excluded.car, paint = excluded.paint, updated_at = now()
-         returning *",
-    )
-    .bind(&account)
-    .bind(&handle)
-    .bind(&character)
-    .bind(&car)
-    .bind(&paint)
-    .fetch_one(db())
-    .await
-    .map_err(|e| if e.to_string().contains("arena_players_handle_idx") { Error::conflict(format!("@{handle} is taken.")) } else { e.into() })
+    let mut tx = db().begin().await?;
+    let updated = sqlx::query("update arena_players set character = $2, car = $3, paint = $4, updated_at = now() where account_id = $1").bind(&account).bind(&character).bind(&car).bind(&paint).execute(&mut *tx).await?;
+    if updated.rows_affected() == 0 {
+        // locked, so the link can't go while the player is made
+        let label: Option<String> = sqlx::query_scalar("select label from agent_id_links where holder = 'user:' || $1 for update").bind(&account).fetch_optional(&mut *tx).await?;
+        let label = label.ok_or_else(|| Error::forbidden("Link your Binance Agent ID to play."))?;
+        release_handle(&mut tx, &label, None).await?;
+        sqlx::query("insert into arena_players (account_id, handle, character, car, paint) values ($1, $2, $3, $4, $5) on conflict (account_id) do nothing")
+            .bind(&account)
+            .bind(&label)
+            .bind(&character)
+            .bind(&car)
+            .bind(&paint)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    player(&account).await?.ok_or_else(|| Error::internal("the player wasn't saved"))
 }
 
 // ---------- Ratings ----------
@@ -232,15 +257,16 @@ pub async fn record(account: &str, game: &str, opp: i32, score: f64, k: f64) -> 
 
 pub async fn leaderboard(game: &str, limit: i64) -> Result<Vec<Value>> {
     game_ok(game)?;
-    let rows: Vec<(String, i32, i32, i32, String, String)> = sqlx::query_as(
-        "select p.handle, r.rating, r.wins, r.losses, p.character, p.car from arena_ratings r join arena_players p on p.account_id = r.account_id
+    let rows: Vec<(String, i32, i32, i32, String, String, bool)> = sqlx::query_as(
+        "select p.handle, r.rating, r.wins, r.losses, p.character, p.car,
+         exists (select 1 from agent_id_links l where l.holder = 'user:' || p.account_id and l.label = p.handle) from arena_ratings r join arena_players p on p.account_id = r.account_id
          where r.game = $1 and (r.wins + r.losses + r.draws) > 0 order by r.rating desc, r.wins desc limit $2",
     )
     .bind(game)
     .bind(limit.clamp(1, 100))
     .fetch_all(db())
     .await?;
-    Ok(rows.into_iter().enumerate().map(|(i, (handle, rating, wins, losses, character, car))| json!({ "place": i + 1, "handle": handle, "rating": rating, "rank": rank(rating), "wins": wins, "losses": losses, "character": character, "car": car })).collect())
+    Ok(rows.into_iter().enumerate().map(|(i, (handle, rating, wins, losses, character, car, agent_id))| json!({ "place": i + 1, "handle": handle, "agentId": agent_id, "rating": rating, "rank": rank(rating), "wins": wins, "losses": losses, "character": character, "car": car })).collect())
 }
 
 /// A player's public profile: their look, ratings and recent matches.
@@ -255,14 +281,14 @@ pub async fn profile(handle: &str) -> Result<Value> {
     .fetch_all(db())
     .await?;
     Ok(json!({
-        "handle": p.handle, "character": p.character, "car": p.car, "paint": p.paint, "since": p.created_at,
+        "handle": p.handle, "agentId": p.agent_id, "character": p.character, "car": p.car, "paint": p.paint, "since": p.created_at,
         "ratings": rs.iter().map(|r| json!({ "game": r.game, "rating": r.rating, "rank": rank(r.rating), "wins": r.wins, "losses": r.losses, "draws": r.draws })).collect::<Vec<_>>(),
         "recent": recent.into_iter().map(|(id, game, mode, place, seats, stake, at)| json!({ "id": id, "game": game, "mode": mode, "place": place, "seats": seats, "staked": stake.is_some(), "at": at })).collect::<Vec<_>>(),
     }))
 }
 
 pub fn player_view(p: &Player) -> Value {
-    json!({ "handle": p.handle, "character": p.character, "car": p.car, "paint": p.paint })
+    json!({ "handle": p.handle, "agentId": p.agent_id, "character": p.character, "car": p.car, "paint": p.paint })
 }
 
 // ---------- Matches ----------
@@ -568,6 +594,14 @@ pub fn start_background() {
             loop {
                 tick.tick().await;
                 n += 1;
+                // every ten minutes, on its own so a slow network can't hold up the games
+                if n % 600 == 60 {
+                    tokio::spawn(async {
+                        if let Err(e) = crate::agentid::recheck_people().await {
+                            eprintln!("[agent-id] recheck: {}", e.message);
+                        }
+                    });
+                }
                 kizuna::check_timers().await;
                 if n % 5 == 0 {
                     if let Err(e) = stakes::sweep().await {
