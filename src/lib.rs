@@ -20,6 +20,8 @@ pub mod data;
 pub mod binancepay;
 pub mod bliss;
 pub mod db;
+pub mod earn;
+pub mod ens;
 pub mod env;
 pub mod environment;
 pub mod erc8004;

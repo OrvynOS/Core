@@ -9,7 +9,7 @@ use alloy::sol;
 
 use crate::db::{db, log_agent, Agent, AgentLogKind};
 use crate::error::{Error, Result};
-use crate::evm;
+use crate::{ens, evm};
 
 sol! {
     #[sol(rpc)]
@@ -76,7 +76,16 @@ pub async fn handle_free_of_agent_id(handle: &str, wallets: &[String]) -> bool {
 
 // ---------- Links ----------
 //
-// An Agent ID is linked to one person or one agent at a time (agent_id_links: the name is its key).
+// A person's Orvyn ID is an Agent ID (alice.ai) or an ENS name (alice.eth), whichever they've linked.
+// An agent's is always an Agent ID. An Agent ID is kept without its ".ai" ("alice", their @alice) and
+// an ENS name in full ("alice.eth", their @alice.eth), so the two can't be mixed up.
+//
+// ENS names are on Ethereum, and Orvyn's sign-ins are checked on BNB Chain. A contract wallet's
+// address can belong to different people on the two, so an ENS name always needs its owner's
+// signature, checked on Ethereum, even when the addresses are the same. For the same reason, it's
+// only still theirs while the wallet that signed owns it.
+//
+// A name is linked to one person or one agent at a time (agent_id_links: the name is its key).
 // It can be linked elsewhere once it's unlinked, or once it has moved to a wallet that isn't the
 // linked person's or agent's. Who holds it is read from the chain on linking and every hour after.
 //
@@ -99,6 +108,27 @@ pub struct Link {
     pub agentic: bool,
 }
 
+/// "alice" → "alice.ai"; "alice.eth" stays as it is.
+pub fn full_name(label: &str) -> String {
+    if ens::is_name(label) { label.to_string() } else { format!("{label}.ai") }
+}
+
+/// What someone typed, as it's kept: "Alice.ai" → "alice", "Alice.eth" → "alice.eth".
+pub fn any_label(input: &str) -> Option<String> {
+    if ens::is_name(&input.trim().to_lowercase()) { ens::name(input) } else { agent_id_label(input) }
+}
+
+/// The wallet that holds a name now, on the name's own chain. None if nobody does.
+async fn owner_of(label: &str) -> Result<Option<Address>> {
+    if ens::is_name(label) { ens::owner(label).await } else { agent_id_owner(label).await }
+}
+
+/// Whether a linked name still belongs to who it's linked to. An outage is an error.
+pub async fn still_linked(link: &Link) -> Result<bool> {
+    let Some(owner) = owner_of(&link.label).await? else { return Ok(false) };
+    still_theirs(&mut *db().acquire().await?, link, &format!("{owner:#x}")).await
+}
+
 fn user(account: &str) -> String {
     format!("user:{}", account.to_lowercase())
 }
@@ -108,11 +138,11 @@ pub async fn link_of(account: &str) -> Result<Option<Link>> {
     Ok(sqlx::query_as("select label, holder, wallet, agentic from agent_id_links where holder = $1").bind(user(account)).fetch_optional(db()).await?)
 }
 
-/// Accounts' linked names ("alice.ai"), for showing who's who.
+/// Accounts' linked names ("alice.ai" or "alice.eth"), for showing who's who.
 pub async fn names_of(accounts: &[String]) -> Result<Vec<(String, String)>> {
     let holders: Vec<String> = accounts.iter().map(|a| user(a)).collect();
     let rows: Vec<(String, String)> = sqlx::query_as("select substr(holder, 6), label from agent_id_links where holder = any($1)").bind(&holders).fetch_all(db()).await?;
-    Ok(rows.into_iter().map(|(a, l)| (a, format!("{l}.ai"))).collect())
+    Ok(rows.into_iter().map(|(a, l)| (a, full_name(&l))).collect())
 }
 
 /// Note something in the agent's activity, once the change itself is saved: if that fails, the change
@@ -129,6 +159,9 @@ pub(crate) async fn note(agent_id: &str, text: &str) {
 async fn still_theirs(db: &mut sqlx::PgConnection, link: &Link, owner: &str) -> Result<bool> {
     if link.agentic && link.wallet.eq_ignore_ascii_case(owner) {
         return Ok(true);
+    }
+    if ens::is_name(&link.label) {
+        return Ok(link.wallet.eq_ignore_ascii_case(owner));
     }
     if let Some(id) = link.holder.strip_prefix("agent:") {
         let agent: Option<Agent> = sqlx::query_as("select * from agents where id = $1").bind(id).fetch_optional(&mut *db).await?;
@@ -165,7 +198,7 @@ async fn put_link(tx: &mut sqlx::PgConnection, label: &str, holder: &str, owner:
     if let Some(link) = existing.filter(|l| l.holder != holder) {
         if still_theirs(&mut *tx, &link, owner).await? {
             let whose = if link.holder.starts_with("agent:") { "an agent" } else { "another account" };
-            return Err(Error::conflict(format!("{label}.ai is already linked to {whose}. Unlink it there first.")));
+            return Err(Error::conflict(format!("{} is already linked to {whose}. Unlink it there first.", full_name(label))));
         }
         remove(&mut *tx, label, &link.holder).await?;
     }
@@ -189,8 +222,8 @@ async fn put_link(tx: &mut sqlx::PgConnection, label: &str, holder: &str, owner:
 
 /// Names that could pass for Orvyn or its staff can't be a person's (Orvyn's own name is orvyn.ai).
 fn allowed(label: &str) -> Result<()> {
-    if crate::arena::reserved(label) && format!("{label}.ai") != ORVYN_AGENT_ID {
-        return Err(Error::invalid(format!("{label}.ai can't be used as an Orvyn ID.")));
+    if crate::arena::reserved(label.trim_end_matches(".eth")) && full_name(label) != ORVYN_AGENT_ID {
+        return Err(Error::invalid(format!("{} can't be used as an Orvyn ID.", full_name(label))));
     }
     Ok(())
 }
@@ -218,12 +251,13 @@ pub(crate) async fn put_agent(tx: &mut sqlx::PgConnection, agent: &Agent, label:
 }
 
 fn link_message(label: &str, account: &str, wallet: &str, nonce: &str, issued_at: &str) -> String {
+    let name = full_name(label);
     [
-        format!("Link {label}.ai to an Orvyn account."),
+        format!("Link {name} to an Orvyn account."),
         String::new(),
         "Only sign this at app.orvyn.cash, and only if the account below is yours. It's free, nothing moves, and it gives no access to this wallet.".into(),
         String::new(),
-        format!("Agent ID: {label}.ai"),
+        format!("{}: {name}", if ens::is_name(label) { "ENS name" } else { "Agent ID" }),
         format!("Held by: {wallet}"),
         format!("Orvyn account: {account}"),
         format!("Nonce: {nonce}"),
@@ -234,23 +268,32 @@ fn link_message(label: &str, account: &str, wallet: &str, nonce: &str, issued_at
 
 /// The label someone typed and the wallet that holds it now.
 async fn held(name: &str) -> Result<(String, String)> {
-    let label = agent_id_label(name).ok_or_else(|| Error::invalid("Enter an Agent ID like alice.ai."))?;
+    let label = any_label(name).ok_or_else(|| {
+        Error::invalid(if name.trim().to_lowercase().ends_with(".eth") {
+            "Enter an ENS name like alice.eth: at least 3 letters, numbers or hyphens before .eth. Subnames and other characters can't be linked."
+        } else {
+            "Enter an Agent ID like alice.ai."
+        })
+    })?;
     allowed(&label)?;
-    let owner = agent_id_owner(&label).await?.ok_or_else(|| Error::invalid(format!("{label}.ai isn't a registered Agent ID.")))?;
-    Ok((label, format!("{owner:#x}")))
+    match owner_of(&label).await? {
+        Some(owner) => Ok((label, format!("{owner:#x}"))),
+        None if ens::is_name(&label) => Err(Error::invalid(format!("{label} doesn't have an owner right now: it isn't registered, it has expired, or it's being upgraded to ENSv2."))),
+        None => Err(Error::invalid(format!("{label}.ai isn't a registered Agent ID."))),
+    }
 }
 
-/// Start linking: which wallet holds the name, and what it has to sign (null when it's the wallet
-/// they signed in with).
+/// Start linking: which wallet holds the name, and what it has to sign (null for an Agent ID in the
+/// wallet they signed in with; never null for an ENS name).
 pub async fn link_start(account: &str, name: &str) -> Result<serde_json::Value> {
     let account = account.to_lowercase();
     let (label, wallet) = held(name).await?;
-    let message = (wallet != account).then(|| link_message(&label, &account, &wallet, &hex::encode(rand::random::<[u8; 16]>()), &crate::public::iso(chrono::Utc::now())));
-    Ok(serde_json::json!({ "name": format!("{label}.ai"), "wallet": wallet, "message": message }))
+    let message = (wallet != account || ens::is_name(&label)).then(|| link_message(&label, &account, &wallet, &hex::encode(rand::random::<[u8; 16]>()), &crate::public::iso(chrono::Utc::now())));
+    Ok(serde_json::json!({ "name": full_name(&label), "wallet": wallet, "message": message }))
 }
 
 /// Link the name to a person. It becomes their Orvyn ID. Its holder must be this account's own
-/// wallet, or have signed `proof` (message, signature) from `link_start`, which works once, for
+/// wallet (for an Agent ID only), or have signed `proof` (message, signature) from `link_start`, which works once, for
 /// ten minutes.
 pub async fn link_person(account: &str, name: &str, proof: Option<(&str, &str)>) -> Result<Link> {
     let account = account.to_lowercase();
@@ -259,8 +302,8 @@ pub async fn link_person(account: &str, name: &str, proof: Option<(&str, &str)>)
     }
     let (label, wallet) = held(name).await?;
     let mut nonce = None;
-    if wallet != account {
-        let (message, signature) = proof.ok_or_else(|| Error::invalid(format!("Sign with the wallet that holds {label}.ai.")))?;
+    if wallet != account || ens::is_name(&label) {
+        let (message, signature) = proof.ok_or_else(|| Error::invalid(format!("Sign with the wallet that holds {}.", full_name(&label))))?;
         let field = |k: &str| message.split('\n').find_map(|l| l.strip_prefix(k)).unwrap_or("");
         let (n, issued) = (field("Nonce: "), field("Issued At: "));
         // The whole text has to be ours, for this name, this account and the wallet that holds it now.
@@ -272,8 +315,9 @@ pub async fn link_person(account: &str, name: &str, proof: Option<(&str, &str)>)
             return Err(Error::invalid("The signature expired. Start again."));
         }
         let sig = hex::decode(signature.trim_start_matches("0x")).unwrap_or_default();
-        if !evm::sig::verify_hash(evm::parse_address(&wallet)?, evm::sig::message_hash(message), &sig).await? {
-            return Err(Error::forbidden(format!("That wasn't signed by the wallet that holds {label}.ai.")));
+        let chain = if ens::is_name(&label) { evm::ETHEREUM.key } else { evm::BSC.key };
+        if !evm::sig::verify_hash_on(chain, evm::parse_address(&wallet)?, evm::sig::message_hash(message), &sig).await? {
+            return Err(Error::forbidden(format!("That wasn't signed by the wallet that holds {}.", full_name(&label))));
         }
         nonce = Some(format!("agent-id:{n}"));
     }
@@ -312,7 +356,7 @@ pub async fn unlink_person(account: &str) -> Result<()> {
 pub async fn recheck_people() -> Result<()> {
     let rows: Vec<Link> = sqlx::query_as("select label, holder, wallet, agentic from agent_id_links where holder like 'user:%' and verified_at < now() - interval '1 hour' order by verified_at limit 200").fetch_all(db()).await?;
     for link in rows {
-        let Ok(owner) = agent_id_owner(&link.label).await else { continue };
+        let Ok(owner) = owner_of(&link.label).await else { continue };
         let owner = owner.map(|o| format!("{o:#x}"));
         let theirs = match &owner {
             Some(o) => still_theirs(&mut *db().acquire().await?, &link, o).await?,

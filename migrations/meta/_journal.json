@@ -190,6 +190,13 @@
       "when": 1796169600004,
       "tag": "0026_agentic_signin",
       "breakpoints": true
+    },
+    {
+      "idx": 27,
+      "version": "7",
+      "when": 1796169600005,
+      "tag": "0027_earn_terms",
+      "breakpoints": true
     }
   ]
 }

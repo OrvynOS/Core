@@ -20,6 +20,12 @@ pub fn recover(hash: B256, signature: &[u8]) -> Option<Address> {
 /// Whether `signature` is `address`'s signature of `hash`: an EOA's, or a smart wallet's (checked
 /// on chain). RPC failures are errors; a signature that doesn't check out is `false`.
 pub async fn verify_hash(address: Address, hash: B256, signature: &[u8]) -> Result<bool> {
+    verify_hash_on(super::BSC.key, address, hash, signature).await
+}
+
+/// The same, on a given chain. A contract wallet can have different owners on different chains, so
+/// this has to be the chain that what it's proving is on.
+pub async fn verify_hash_on(chain: &str, address: Address, hash: B256, signature: &[u8]) -> Result<bool> {
     if recover(hash, signature) == Some(address) {
         return Ok(true);
     }
@@ -27,7 +33,7 @@ pub async fn verify_hash(address: Address, hash: B256, signature: &[u8]) -> Resu
     let mut data = code;
     data.extend((address, hash, Bytes::copy_from_slice(signature)).abi_encode_params());
     let call = TransactionRequest::default().input(Bytes::from(data).into());
-    match super::bsc().call(call).await {
+    match super::provider(chain)?.call(call).latest().await {
         // The validator's creation code returns one byte: 0x01 valid.
         Ok(out) => Ok(out.last() == Some(&1)),
         // A revert means the signature isn't valid (the validator reverts on bad input).
