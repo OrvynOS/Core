@@ -38,6 +38,15 @@ fn check_limits(ctx: &Ctx, symbol: &str, amount: f64) -> Result<()> {
     Ok(())
 }
 
+/// OrvynPay's contracts check the paying wallet itself. An Agent ID in an Agentic Wallet makes the
+/// agent premium, but doesn't let its own wallet pay. (If it can't be read, the contract decides.)
+async fn check_wallet(ctx: &Ctx) -> Result<()> {
+    if let Ok(false) = crate::agentid::wallet_holds_agent_id(&ctx.agent.evm_address).await {
+        return Err(Error::forbidden("OrvynPay only works from a wallet that holds an Agent ID itself, and this agent's wallet doesn't. An Agent ID in an Agentic Wallet or the owner's wallet doesn't count. Nothing was sent."));
+    }
+    Ok(())
+}
+
 async fn payments_today(agent_id: &str) -> Result<i64> {
     Ok(sqlx::query_scalar("select count(*) from agent_logs where agent_id = $1 and kind = 'payment' and created_at >= now() - interval '1 day'").bind(agent_id).fetch_one(db()).await?)
 }
@@ -190,6 +199,7 @@ impl Plugin for OrvynPayPlugin {
                         let private = v["private"].as_bool().unwrap_or(false);
                         let r: Result<Value> = async {
                             check_limits(&ctx, &symbol, amount)?;
+                            check_wallet(&ctx).await?;
                             let max = ctx.num("maxPaymentsPerDay");
                             if payments_today(&ctx.agent.id).await? as f64 >= max {
                                 return Err(Error::forbidden(format!("the daily limit of {} payments is reached", crate::auth::js_number(max))));
@@ -233,6 +243,7 @@ impl Plugin for OrvynPayPlugin {
                                 return Err(Error::forbidden("the creator doesn't allow private payments"));
                             }
                             check_limits(&ctx, &symbol, amount)?;
+                            check_wallet(&ctx).await?;
                             let txs = private_send(&ctx, PrivateKind::Deposit, &symbol, amount_of(&symbol, amount)?, None).await?;
                             log_agent(&ctx.agent.id, AgentLogKind::Payment, &format!("Shielded {} {symbol}", crate::auth::js_number(amount))).await?;
                             Ok(txs)

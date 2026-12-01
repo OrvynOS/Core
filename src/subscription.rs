@@ -14,6 +14,10 @@ pub async fn run_billing(input: Agent) -> Result<Agent> {
     }
     if agent.status == "live" {
         agent = crate::erc8004::mirror_to_erc8004(agent).await?;
+        // never a reason to hold up billing: it's tried again on the next pass
+        if let Err(e) = crate::erc8004::follow_handle(&agent).await {
+            eprintln!("[erc8004] {}: {}", agent.id, e.message);
+        }
     }
     if !billing_enabled() {
         // No registry configured (local dev): hosting only.

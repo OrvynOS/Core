@@ -294,3 +294,29 @@ async fn market_deals() {
         assert!(e.contains(why), "{e}");
     }
 }
+
+#[tokio::test]
+async fn an_erc8004_entry_can_only_point_to_an_orvyn_agent() {
+    use alloy::sol_types::SolCall;
+    alloy::sol! {
+        function setAgentURI(uint256 agentId, string newURI);
+        function setMetadata(uint256 agentId, string key, bytes value);
+        function transferFrom(address from, address to, uint256 tokenId);
+    }
+    let v = setup();
+    let agent = agent_of(&v);
+    let registry: Address = "0x8004a169fb4a3325136eb29fa0ceb6d2e539a432".parse().unwrap();
+    let check = async |data: Vec<u8>, value: u64| {
+        let tx = TxRequest { chain_id: 56, to: Some(registry), data: data.into(), value: U256::from(value), ..Default::default() };
+        rules::check_evm_transaction(&tx, &agent, None).await.map(|c| c.summary).map_err(|e| e.message)
+    };
+    let uri = |u: &str| setAgentURICall { agentId: U256::from(7u8), newURI: u.into() }.abi_encode();
+    let good = "https://nova1938.orvyn.cash/.well-known/agent-registration.json";
+    assert_eq!(check(uri(good), 0).await.unwrap(), format!("ERC-8004 entry now at {good}"));
+    assert!(check(uri(good), 1).await.is_err(), "no BNB with it");
+    for bad in ["https://evil.com/x.json", "https://nova.orvyn.cash.evil.com/.well-known/agent-registration.json", "https://nova.orvyn.cash/other.json", "https://app.orvyn.cash/.well-known/agent-registration.json", ""] {
+        assert!(check(uri(bad), 0).await.is_err(), "{bad}");
+    }
+    assert!(check(setMetadataCall { agentId: U256::from(7u8), key: "agentWallet".into(), value: vec![1].into() }.abi_encode(), 0).await.is_err());
+    assert!(check(transferFromCall { from: registry, to: registry, tokenId: U256::from(7u8) }.abi_encode(), 0).await.is_err());
+}

@@ -16,6 +16,7 @@ use crate::error::Result;
 use crate::evm::{self, rpc_error};
 
 sol! {
+    #[sol(rpc)]
     interface IdentityRegistry {
         function register(string agentURI) returns (uint256 agentId);
         function setAgentURI(uint256 agentId, string newURI);
@@ -40,6 +41,12 @@ pub fn root_domain() -> String {
 
 pub fn agent_uri(handle: &str) -> String {
     format!("https://{handle}.{}/.well-known/agent-registration.json", root_domain())
+}
+
+/// Whether a URI is exactly where Orvyn serves some agent's registration file.
+pub fn is_agent_uri(uri: &str) -> bool {
+    let handle = uri.strip_prefix("https://").and_then(|u| u.split_once('.')).map(|(h, _)| h);
+    handle.is_some_and(|h| crate::public::validate_handle(h).is_none() && uri == agent_uri(h))
 }
 
 /// The ERC-8004 registration file (registration-v1) for an agent.
@@ -79,6 +86,57 @@ async fn fail(agent: &Agent, message: &str) -> Result<Agent> {
     Ok(sqlx::query_as("update agents set erc8004_error = $2 where id = $1 returning *").bind(&agent.id).bind(crate::http::clip(message, 500)).fetch_one(db()).await?)
 }
 
+/// Make sure the agent's wallet can pay the gas for a call to the registry, topping it up a little if
+/// there's a sponsor. Err: why it can't.
+async fn fund_gas(agent: &Agent, data: &[u8]) -> Result<std::result::Result<(), String>> {
+    let e = env();
+    let chain = evm::evm_chain(&e.erc8004_chain)?;
+    let p = evm::provider(&e.erc8004_chain)?;
+    let owner = evm::parse_address(&agent.evm_address)?;
+    let registry = evm::parse_address(&e.erc8004_registry)?;
+    let gas = p.estimate_gas(TransactionRequest::default().from(owner).to(registry).input(data.to_vec().into())).await.map_err(rpc_error)?;
+    let per_gas = p.get_gas_price().await.map_err(rpc_error)?;
+    let needed = U256::from(gas) * U256::from(per_gas) * U256::from(3u8) / U256::from(2u8);
+    let balance = p.get_balance(owner).await.map_err(rpc_error)?;
+    if balance < needed {
+        let top_up = needed * U256::from(2u8) - balance;
+        let amount = |w: U256| crate::auth::js_number(evm::to_bnb(w));
+        let Some(sponsor) = &e.orvyn_erc8004_sponsor_key else {
+            return Ok(Err(format!("needs about {} {} on {} for gas", amount(needed), chain.native_symbol, chain.label)));
+        };
+        if top_up > U256::from(MAX_SPONSOR_WEI) {
+            return Ok(Err(format!("gas on {} is unusually high; not sponsoring {} {}", chain.label, amount(top_up), chain.native_symbol)));
+        }
+        crate::wallets::send_from_key(sponsor, owner, Default::default(), top_up).await?;
+    }
+    Ok(Ok(()))
+}
+
+/// Point the agent's entry at its own page, if its handle has changed since: otherwise it would lead
+/// to whoever has the old handle now. Only if the agent still owns the entry and it's still one of
+/// Orvyn's addresses (an owner may have set their own). Returns whether it changed.
+pub async fn follow_handle(agent: &Agent) -> Result<bool> {
+    let e = env();
+    let (Some(handle), Some(id)) = (agent.handle.as_deref(), agent.erc8004_agent_id.as_deref().and_then(|v| v.parse::<U256>().ok())) else { return Ok(false) };
+    if !e.erc8004_enabled {
+        return Ok(false);
+    }
+    let registry = evm::parse_address(&e.erc8004_registry)?;
+    let wallet = evm::parse_address(&agent.evm_address)?;
+    let r = IdentityRegistry::new(registry, evm::provider(&e.erc8004_chain)?);
+    let now = r.tokenURI(id).call().await.map_err(rpc_error)?;
+    let want = agent_uri(handle);
+    if now == want || !is_agent_uri(&now) || r.ownerOf(id).call().await.map_err(rpc_error)? != wallet {
+        return Ok(false);
+    }
+    let data = IdentityRegistry::setAgentURICall { agentId: id, newURI: want.clone() }.abi_encode();
+    if let Err(why) = fund_gas(agent, &data).await? {
+        return Err(crate::Error::unavailable(format!("its ERC-8004 entry still points to {now}: {why}")));
+    }
+    crate::wallets::agent_send(&agent.id, &agent.evm_wallet, registry, data.into(), U256::ZERO).await?;
+    Ok(true)
+}
+
 /// Register the agent in the ERC-8004 Identity Registry (idempotent). Failures are recorded on the
 /// agent and retried on a later pass.
 pub async fn mirror_to_erc8004(agent: Agent) -> Result<Agent> {
@@ -88,25 +146,10 @@ pub async fn mirror_to_erc8004(agent: Agent) -> Result<Agent> {
         return Ok(agent);
     }
     let result = async {
-        let chain = evm::evm_chain(&e.erc8004_chain)?;
         let registry = evm::parse_address(&e.erc8004_registry)?;
-        let p = evm::provider(&e.erc8004_chain)?;
-        let owner = evm::parse_address(&agent.evm_address)?;
         let data = IdentityRegistry::registerCall { agentURI: agent_uri(&handle) }.abi_encode();
-        let gas = p.estimate_gas(TransactionRequest::default().from(owner).to(registry).input(data.clone().into())).await.map_err(rpc_error)?;
-        let per_gas = p.get_gas_price().await.map_err(rpc_error)?;
-        let needed = U256::from(gas) * U256::from(per_gas) * U256::from(3u8) / U256::from(2u8);
-        let balance = p.get_balance(owner).await.map_err(rpc_error)?;
-        if balance < needed {
-            let top_up = needed * U256::from(2u8) - balance;
-            let amount = |w: U256| crate::auth::js_number(evm::to_bnb(w));
-            let Some(sponsor) = &e.orvyn_erc8004_sponsor_key else {
-                return Ok(Err(format!("needs about {} {} on {} for gas", amount(needed), chain.native_symbol, chain.label)));
-            };
-            if top_up > U256::from(MAX_SPONSOR_WEI) {
-                return Ok(Err(format!("gas on {} is unusually high; not sponsoring {} {}", chain.label, amount(top_up), chain.native_symbol)));
-            }
-            crate::wallets::send_from_key(sponsor, owner, Default::default(), top_up).await?;
+        if let Err(why) = fund_gas(&agent, &data).await? {
+            return Ok(Err(why));
         }
         let tx = crate::wallets::agent_send(&agent.id, &agent.evm_wallet, registry, data.into(), U256::ZERO).await?;
         let receipt = crate::wallets::receipt_of(tx).await?.ok_or_else(|| crate::Error::internal("no receipt"))?;

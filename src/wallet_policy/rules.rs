@@ -7,7 +7,8 @@
 //! - The Orvyn registry: `pay` (hosting), for this agent's own id; counted against the daily caps.
 //! - four.meme TokenManager2 `createToken` (the agent launching its token), launch fee capped; or
 //!   Flap's Portal `newTokenV6`, with the agent as beneficiary and its first buy capped.
-//! - The ERC-8004 identity registry: `register` only.
+//! - The ERC-8004 identity registry: `register`, and `setAgentURI` to an Orvyn agent's registration
+//!   file and nothing else (the registry only lets an entry's owner set it).
 //! - Approvals: Permit2 for x402, the registry for hosting in USDT/USDC, trading routers (exact).
 //! - Trading, Aster deposits, OrvynPay, Venus supply and Orvyn RNG: their own modules.
 //!
@@ -35,6 +36,7 @@ sol! {
     }
     interface Erc8004 {
         function register(string agentURI) returns (uint256);
+        function setAgentURI(uint256 agentId, string newURI);
     }
     interface Erc20 {
         function transfer(address to, uint256 amount) returns (bool);
@@ -198,6 +200,11 @@ pub async fn check_evm_transaction(tx: &TxRequest, agent: &EvmAgent, grant: Opti
         return Err(refuse("BNB may only be attached to registry payments, launches, trades and owner-signed withdrawals"));
     }
     if to == c.erc8004_registry && c.erc8004_chain == "bsc" {
+        if let Ok(set) = Erc8004::setAgentURICall::abi_decode(data) {
+            if crate::erc8004::is_agent_uri(&set.newURI) {
+                return ok(format!("ERC-8004 entry now at {}", set.newURI), spends);
+            }
+        }
         if Erc8004::registerCall::abi_decode(data).is_err() {
             return Err(refuse("only registering with the ERC-8004 registry is allowed"));
         }

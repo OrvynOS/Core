@@ -4,7 +4,9 @@
 //!   nothing typed, and Orvyn always signs out and never stores the session;
 //! - the chain decides: the wallet that signed in has to hold the ID now;
 //! - a cancelled, replaced or declined sign-in links nothing; one person or agent per ID;
-//! - an agent that's already signed in to its Agentic Wallet needs no QR code.
+//! - an agent that's already signed in to its Agentic Wallet needs no QR code;
+//! - an Agent ID moves between one owner's agents: the one that had its name gets a new one. Nothing
+//!   changes if it's still linked, or the name is another owner's agent's.
 mod support;
 
 use std::collections::HashMap;
@@ -238,5 +240,62 @@ async fn linking_by_signing_in_to_an_agentic_wallet() {
     assert_eq!(baw::view("bot-2").await.unwrap()["status"], "connected");
     let holders: Vec<String> = sqlx::query_scalar("select holder from agent_id_links where label = 'sol'").fetch_all(db).await.unwrap();
     assert_eq!(holders, ["agent:bot-2"]);
+
+    // ---------- moving one between an owner's agents ----------
+    let add = async |id: &str, owner: &str| {
+        sqlx::query("insert into agents (id, handle, name, symbol, owner_account_id, ai_provider, ai_model, ai_key_encrypted, ai_key_hint, evm_address, evm_wallet, status) values ($1, $1, $1, 'ATLAS', $2, 'x', 'x', 'x', 'x', '0x00000000000000000000000000000000000000b1', '{}', 'live')")
+            .bind(id).bind(owner).execute(db).await.unwrap();
+        load(id).await
+    };
+    let handle = async |id: &str| load(id).await.handle.unwrap();
+    let mut link_to = async |owner: &str, id: &str| {
+        let agent = load(id).await;
+        signin::start(owner, Some(&agent)).await.unwrap();
+        settle(owner, Some(&agent)).await
+    };
+    let logs = async |id: &str| sqlx::query_scalar::<_, String>("select message from agent_logs where agent_id = $1 order by id desc limit 1").bind(id).fetch_one(db).await.unwrap();
+    give("nova", agentic);
+    wallet("nova", agentic);
+    let (rival, third) = (add("rival", &bob).await, add("third", &owner).await);
+    assert_eq!((handle("bot").await.as_str(), load("bot").await.agent_id_name), ("nova", None), "unlinked, and still called nova");
+
+    // another owner proves they hold the ID, but that doesn't take an agent's name from someone else
+    let v = link_to(&bob, &rival.id).await;
+    assert!(v["status"] == "failed" && v["error"].as_str().unwrap().contains("used by another agent"), "{v}");
+    assert_eq!((handle("bot").await.as_str(), handle("rival").await.as_str()), ("nova", "rival"));
+    let links = async || sqlx::query_scalar::<_, String>("select holder from agent_id_links where label = 'nova'").fetch_all(db).await.unwrap();
+    assert!(links().await.is_empty(), "and it isn't linked");
+
+    // the same owner's: the name moves, and the first agent gets a new one and keeps its history
+    for task in ["orvyn-id", "billing", "agent-id"] {
+        sqlx::query("insert into jobs (agent_id, task, next_run_at) values ('bot', $1, now() + interval '1 day'), ('third', $1, now() + interval '1 day')").bind(task).execute(db).await.unwrap();
+    }
+    sqlx::query("insert into knowledge_docs (agent_id, title, content) values ('bot', 'kept', 'kept')").execute(db).await.unwrap();
+    assert_eq!(link_to(&owner, &third.id).await["status"], "linked");
+    let t = load("third").await;
+    assert_eq!((t.handle.as_deref(), t.agent_id_name.as_deref(), agentid::is_premium(&t)), (Some("nova"), Some("nova"), true));
+    let first = load("bot").await;
+    let new_name = first.handle.clone().unwrap();
+    assert!(new_name.starts_with('w') && new_name.len() == 5 && new_name[1..].chars().all(|c| c.is_ascii_digit()), "{new_name}: from its ticker, like a new agent's");
+    assert_eq!((first.agent_id_name.as_deref(), agentid::is_premium(&first), first.name.as_str()), (None, false, "W"), "its own name stays");
+    let kept: i64 = sqlx::query_scalar("select count(*) from knowledge_docs where agent_id = 'bot'").fetch_one(db).await.unwrap();
+    assert_eq!(kept, 1);
+    assert!(logs("bot").await.contains(&format!("now linked to third. This agent's new address is {new_name}@orvyn.cash")), "{}", logs("bot").await);
+    assert!(logs("third").await.contains("address is now nova@orvyn.cash"));
+    // what's on chain is brought in line now, and nothing else is rushed
+    let due: Vec<String> = sqlx::query_scalar("select agent_id || ' ' || task from jobs where next_run_at <= now() order by 1").fetch_all(db).await.unwrap();
+    assert_eq!(due, ["bot billing", "bot orvyn-id", "third billing", "third orvyn-id"]);
+
+    // while it's linked it stays put, and nobody is renamed
+    let v = link_to(&owner, "bot").await;
+    assert!(v["error"].as_str().unwrap().contains("already linked to an agent"), "{v}");
+    assert_eq!((handle("third").await.as_str(), handle("bot").await), ("nova", new_name.clone()));
+
+    // and back again
+    agentid::unlink("agent:third").await.unwrap();
+    assert_eq!(link_to(&owner, "bot").await["status"], "linked");
+    let back = handle("third").await;
+    assert!(handle("bot").await == "nova" && back.starts_with("atlas") && back != "atlas", "{back}");
+    assert_eq!(links().await, ["agent:bot"]);
     let _ = (std::fs::remove_file(&b.log), std::fs::remove_file(&b.gate));
 }

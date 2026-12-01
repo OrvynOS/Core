@@ -137,5 +137,21 @@ async fn orvyn_id_follows_the_agent() {
     assert_eq!(id.ownerOf(token).call().await.unwrap(), new_wallet);
     assert_eq!(id.tokenURI(token).call().await.unwrap(), "https://atlas-two.orvyn.cash/.well-known/orvyn-id.json");
     assert_eq!(id.agentIdOf(token).call().await.unwrap().name, "");
-    println!("ok: OrvynID #{token} issued, linked, recorded, moved and cleared");
+
+    // An Agent ID in an Agentic Wallet (neither the agent's nor its creator's): the contract won't
+    // record it, so it isn't sent, and the sync still does everything else.
+    let agentic: Address = "0x00000000000000000000000000000000000000aa".parse().unwrap();
+    let ids = MockAgentIds::new(agent_ids, owner.clone());
+    ids.set("nova".into(), agentic).send().await.unwrap().get_receipt().await.unwrap();
+    sqlx::query("update agents set handle = 'nova', agent_id_name = 'nova', agent_id_verified_at = now() where id = 'atlas-1'").execute(db).await.unwrap();
+    assert_eq!(orvyn_core::orvyn_id::sync(&agent().await).await.expect("not an error"), ["handle"]);
+    assert!(orvyn_core::orvyn_id::sync(&agent().await).await.unwrap().is_empty(), "and it isn't tried again and again");
+    assert_eq!(id.agentIdOf(token).call().await.unwrap().name, "");
+    // Moved to the agent's creator, it can be recorded. One recorded earlier makes way for one that can't be.
+    ids.set("nova".into(), creator).send().await.unwrap().get_receipt().await.unwrap();
+    assert_eq!(orvyn_core::orvyn_id::sync(&agent().await).await.unwrap(), ["agent-id"]);
+    ids.set("other".into(), agentic).send().await.unwrap().get_receipt().await.unwrap();
+    sqlx::query("update agents set handle = 'other', agent_id_name = 'other' where id = 'atlas-1'").execute(db).await.unwrap();
+    assert_eq!(orvyn_core::orvyn_id::sync(&agent().await).await.unwrap(), ["handle", "agent-id-cleared"]);
+    println!("ok: OrvynID #{token} issued, linked, recorded, moved and cleared, and an Agentic Wallet's ID left off");
 }

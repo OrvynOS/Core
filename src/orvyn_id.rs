@@ -5,7 +5,9 @@
 //!
 //! The chain is the source of truth: `sync` reads the agent's token and changes only what differs
 //! (issue it, then handle, creator, wallet, ERC-8004 link, Agent ID). Orvyn's operator key is the
-//! contract's issuer. Off unless ORVYN_ID_CONTRACT is set.
+//! contract's issuer. The contract only records an Agent ID held by the agent's own wallet or its
+//! creator's, so one in an Agentic Wallet can't be on the token: the contract is asked first, and the
+//! agent's OrvynID document still names it. Off unless ORVYN_ID_CONTRACT is set.
 
 use alloy::primitives::{Address, U256};
 use alloy::sol;
@@ -72,6 +74,16 @@ fn wanted_agent_id(agent: &Agent) -> String {
     }
 }
 
+/// Whether the contract would record this Agent ID now. An outage is an error, never a "no".
+async fn recordable(contract: Address, token: U256, name: &str) -> Result<bool> {
+    let operator: alloy::signers::local::PrivateKeySigner = operator_key()?.parse().map_err(|_| Error::unavailable("bad Orvyn key"))?;
+    match IOrvynID::new(contract, evm::bsc()).recordAgentId(token, name.to_string()).from(operator.address()).call().await {
+        Ok(_) => Ok(true),
+        Err(e) if e.to_string().to_lowercase().contains("revert") => Ok(false),
+        Err(e) => Err(rpc_error(e)),
+    }
+}
+
 /// Bring the agent's OrvynID in line with the agent. Returns what changed.
 pub async fn sync(agent: &Agent) -> Result<Vec<&'static str>> {
     let Some(c) = contract() else { return Ok(vec![]) };
@@ -114,7 +126,10 @@ pub async fn sync(agent: &Agent) -> Result<Vec<&'static str>> {
         send(IOrvynID::linkErc8004Call { tokenId: token, erc8004Id: erc8004 }.abi_encode()).await?;
         changed.push("erc8004");
     }
-    let want = wanted_agent_id(agent);
+    let mut want = wanted_agent_id(agent);
+    if !want.is_empty() && ident.agentIdName != want && !recordable(c, token, &want).await? {
+        want = String::new();
+    }
     if ident.agentIdName != want {
         if want.is_empty() {
             send(IOrvynID::clearAgentIdCall { tokenId: token }.abi_encode()).await?;

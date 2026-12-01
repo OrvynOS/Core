@@ -54,9 +54,15 @@ pub async fn agent_id_owner(label: &str) -> Result<Option<Address>> {
     }
 }
 
+/// Whether a wallet itself holds any Agent ID. An outage is an error.
+pub async fn wallet_holds_agent_id(wallet: &str) -> Result<bool> {
+    let w = evm::parse_address(wallet)?;
+    let registry = AgentIdRegistry::new(registry(), evm::bsc());
+    Ok(registry.balanceOf(w).call().await.map_err(evm::rpc_error)? > U256::ZERO)
+}
+
 pub async fn holds_agent_id(wallet: &str) -> bool {
-    let Ok(w) = evm::parse_address(wallet) else { return false };
-    AgentIdRegistry::new(registry(), evm::bsc()).balanceOf(w).call().await.map(|b| b > U256::ZERO).unwrap_or(false)
+    wallet_holds_agent_id(wallet).await.unwrap_or(false)
 }
 
 /// Which of `wallets` holds `<label>.ai`.
@@ -236,18 +242,67 @@ pub(crate) async fn put_person(tx: &mut sqlx::PgConnection, label: &str, account
     crate::arena::take_handle(&mut *tx, label, account).await
 }
 
+/// An agent that's just been linked, and the one that gave up the name for it, if there was one.
+pub(crate) struct LinkedAgent {
+    pub agent: Agent,
+    /// Its id, and its new handle.
+    pub renamed: Option<(String, String)>,
+}
+
+impl LinkedAgent {
+    /// Once it's saved: note it on both agents, and bring what's on chain in line now, not on their
+    /// next pass (until then, the renamed agent's on-chain entries still have the name it gave up).
+    pub(crate) async fn finish(self, label: &str, holder: &str) -> Agent {
+        note(&self.agent.id, &format!("Verified Agent ID {label}.ai (held by {holder}); address is now {label}@orvyn.cash.")).await;
+        let mut ids = vec![self.agent.id.clone()];
+        if let Some((id, handle)) = self.renamed {
+            note(&id, &format!("{label}.ai is now linked to {}. This agent's new address is {handle}@orvyn.cash. Its mail, jobs and history are kept.", self.agent.name)).await;
+            ids.push(id);
+        }
+        if let Err(e) = sqlx::query("update jobs set next_run_at = now() where agent_id = any($1) and task in ('orvyn-id', 'billing')").bind(&ids).execute(db()).await {
+            eprintln!("[agent-id] rescheduling {ids:?}: {e}");
+        }
+        self.agent
+    }
+}
+
 /// Link a name to an agent: it becomes its handle and address. `owner`: the wallet that holds it,
 /// which its owner has proved is the agent's or theirs.
-pub(crate) async fn put_agent(tx: &mut sqlx::PgConnection, agent: &Agent, label: &str, owner: &str, agentic: bool) -> Result<Agent> {
+///
+/// An unlinked agent keeps its handle. If that's this name, and it has the same owner, it gives the
+/// name up here and gets a new one. Another owner's agent never loses its handle this way.
+pub(crate) async fn put_agent(tx: &mut sqlx::PgConnection, agent: &Agent, label: &str, owner: &str, agentic: bool) -> Result<LinkedAgent> {
     if let Some(why) = crate::public::validate_handle(label) {
         return Err(Error::invalid(format!("{label}.ai can't be used as an Orvyn address: {why}")));
     }
-    let taken: Option<String> = sqlx::query_scalar("select id from agents where handle = $1 and id <> $2").bind(label).bind(&agent.id).fetch_optional(&mut *tx).await?;
-    if taken.is_some() {
-        return Err(Error::conflict(format!("{label}.orvyn.cash is used by another agent; contact support to reclaim it with your Agent ID.")));
-    }
+    // First, so a name that's still linked elsewhere stops here, with nobody renamed.
     put_link(&mut *tx, label, &format!("agent:{}", agent.id), &owner.to_lowercase(), agentic).await?;
-    Ok(sqlx::query_as("update agents set handle = $2, agent_id_name = $2, agent_id_verified_at = now() where id = $1 returning *").bind(&agent.id).bind(label).fetch_one(&mut *tx).await?)
+    let before: Option<Agent> = sqlx::query_as("select * from agents where handle = $1 and id <> $2 for update").bind(label).bind(&agent.id).fetch_optional(&mut *tx).await?;
+    let renamed = match before {
+        None => None,
+        Some(b) if !b.owner_account_id.eq_ignore_ascii_case(&agent.owner_account_id) => {
+            return Err(Error::conflict(format!("{label}.orvyn.cash is used by another agent; contact support to reclaim it with your Agent ID.")));
+        }
+        Some(b) => {
+            let handle = spare_handle(&mut *tx, &b).await?;
+            sqlx::query("update agents set handle = $2 where id = $1").bind(&b.id).bind(&handle).execute(&mut *tx).await?;
+            Some((b.id, handle))
+        }
+    };
+    let agent = sqlx::query_as("update agents set handle = $2, agent_id_name = $2, agent_id_verified_at = now() where id = $1 returning *").bind(&agent.id).bind(label).fetch_one(&mut *tx).await?;
+    Ok(LinkedAgent { agent, renamed })
+}
+
+/// A new handle for an agent, like the ones new agents get. On the caller's connection.
+async fn spare_handle(tx: &mut sqlx::PgConnection, agent: &Agent) -> Result<String> {
+    for _ in 0..10 {
+        let handle = crate::public::suggest_handle(&agent.symbol);
+        let taken: bool = sqlx::query_scalar("select exists (select 1 from agents where handle = $1)").bind(&handle).fetch_one(&mut *tx).await?;
+        if !taken && crate::public::validate_handle(&handle).is_none() && handle_free_of_agent_id(&handle, &wallets_of(agent)).await {
+            return Ok(handle);
+        }
+    }
+    Err(Error::conflict("Couldn't find a new name for the agent that has this one. Try again."))
 }
 
 fn link_message(label: &str, account: &str, wallet: &str, nonce: &str, issued_at: &str) -> String {
@@ -397,10 +452,9 @@ pub async fn claim_agent_id(agent: &Agent, name: &str) -> Result<Agent> {
     }
     let holder = verify_agent_id(&label, &wallets_of(agent)).await?;
     let mut tx = db().begin().await?;
-    let updated = put_agent(&mut tx, agent, &label, &holder, false).await?;
+    let linked = put_agent(&mut tx, agent, &label, &holder, false).await?;
     tx.commit().await?;
-    note(&agent.id, &format!("Verified Agent ID {label}.ai (held by {holder}); address is now {label}@orvyn.cash.")).await;
-    Ok(updated)
+    Ok(linked.finish(&label, &holder).await)
 }
 
 /// Recheck an agent's Agent ID on chain. Moved away: the badge goes (handle and mailbox stay). An

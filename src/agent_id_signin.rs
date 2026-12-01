@@ -108,16 +108,19 @@ async fn link(who: &Who, attempt: Option<&str>, f: Found) -> Result<()> {
             return Err(Error::conflict("This sign-in was cancelled."));
         }
     }
-    match &who.agent {
-        None => agentid::put_person(&mut tx, &f.label, &who.account, &owner, true).await?,
+    let linked = match &who.agent {
+        None => {
+            agentid::put_person(&mut tx, &f.label, &who.account, &owner, true).await?;
+            None
+        }
         Some(id) => {
             let agent: Agent = sqlx::query_as("select * from agents where id = $1").bind(id).fetch_one(&mut *tx).await?;
-            agentid::put_agent(&mut tx, &agent, &f.label, &owner, true).await?;
+            Some(agentid::put_agent(&mut tx, &agent, &f.label, &owner, true).await?)
         }
-    }
+    };
     tx.commit().await?;
-    if let Some(id) = &who.agent {
-        agentid::note(id, &format!("Verified Agent ID {0}.ai (held by {owner}); address is now {0}@orvyn.cash.", f.label)).await;
+    if let Some(linked) = linked {
+        linked.finish(&f.label, &owner).await;
     }
     Ok(())
 }
