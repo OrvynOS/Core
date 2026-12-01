@@ -36,6 +36,7 @@ pub mod invoices;
 pub mod jobs;
 pub mod launchpad;
 pub mod lifecycle;
+pub mod money;
 pub mod oauth;
 pub mod mail;
 pub mod market;

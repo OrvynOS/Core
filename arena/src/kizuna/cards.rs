@@ -108,7 +108,7 @@ pub struct CardDef {
     pub rarity: &'static str,
     /// Tokens are made by other cards and can't go in a deck.
     pub token: bool,
-    /// What the art generator draws.
+    /// What's in the picture.
     pub art: &'static str,
 }
 

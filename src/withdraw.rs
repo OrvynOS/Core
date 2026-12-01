@@ -1,4 +1,5 @@
-//! Creator withdrawals from an agent's wallet on BNB Chain: BNB and BEP-20 tokens. A signed-in
+//! Creator withdrawals from an agent's wallet: BNB and BEP-20 tokens on BNB Chain, and ETH, USDC and
+//! USDT on Ethereum and Base (`crate::money`). A signed-in
 //! session isn't enough: every withdrawal must also be signed by the creator's wallet (EIP-191 over
 //! `withdrawal_message`, fresh nonce), so a stolen session can't drain an agent. The gas reserve
 //! can't be withdrawn, and each withdrawal is posted to the agent's activity.
@@ -10,12 +11,15 @@ use serde_json::{json, Value};
 
 use crate::db::{db, log_agent, Agent, AgentLogKind, Withdrawal};
 use crate::error::{Error, Result};
-use crate::evm::{self, BSC};
+use crate::evm::{self, EvmChain, BSC, MONEY_CHAINS, NATIVE};
+use crate::money;
 use crate::wallet_policy::grants::OwnerGrant;
 
 const GRANT_MAX_AGE_MS: i64 = 10 * 60_000;
 
 pub struct ResolvedAsset {
+    /// Where it is: the part of the key before the colon.
+    pub chain: &'static EvmChain,
     pub key: String,
     pub symbol: String,
     pub decimals: u8,
@@ -36,6 +40,7 @@ async fn bnb_asset(agent: &Agent) -> Result<ResolvedAsset> {
     let gas = evm::native_transfer_cost("bsc").await?;
     let locked = evm::to_wei(agent.gas_reserve_bnb) + gas;
     Ok(ResolvedAsset {
+        chain: &BSC,
         key: "bsc:native".into(),
         symbol: "BNB".into(),
         decimals: 18,
@@ -62,21 +67,38 @@ async fn token_asset(agent: &Agent, token: &str) -> Result<ResolvedAsset> {
     } else {
         erc.symbol().call().await.unwrap_or_else(|_| format!("{}…{}", &token[..6], &token[token.len() - 4..]))
     };
-    Ok(ResolvedAsset { key: format!("bsc:{lower}"), symbol, decimals, balance, max: balance, note: "Gas is paid in BNB from the agent's wallet.".into() })
+    Ok(ResolvedAsset { chain: &BSC, key: format!("bsc:{lower}"), symbol, decimals, balance, max: balance, note: "Gas is paid in BNB from the agent's wallet.".into() })
+}
+
+/// A coin on Ethereum or Base. Only the listed ones: nothing else can be held or sent there.
+async fn money_asset(agent: &Agent, chain: &'static EvmChain, coin: money::Coin) -> Result<ResolvedAsset> {
+    let balance = evm::token_balance(chain.key, coin.token.unwrap_or(NATIVE), &agent.evm_address).await?;
+    let (max, note) = match coin.token {
+        None if balance > U256::ZERO => (balance.saturating_sub(money::native_reserve(chain).await?), format!("Keeps a little ETH for the network fee on {}.", chain.label)),
+        None => (balance, String::new()),
+        Some(_) => (balance, format!("The network fee is paid in ETH on {}, from the agent's wallet.", chain.label)),
+    };
+    Ok(ResolvedAsset { chain, key: format!("{}:{}", chain.key, coin.token.unwrap_or("native")), symbol: coin.symbol.into(), decimals: coin.decimals, balance, max, note })
 }
 
 async fn resolve_asset(agent: &Agent, key: &str) -> Result<ResolvedAsset> {
-    if key == "bsc:native" {
-        return bnb_asset(agent).await;
-    }
-    match key.split_once(':') {
-        Some(("bsc", token)) if evm::is_address(token) => token_asset(agent, token).await,
-        _ => Err(Error::invalid(format!("Unknown asset: {key}"))),
+    let unknown = || Error::invalid(format!("Unknown asset: {key}"));
+    let (chain, token) = key.split_once(':').ok_or_else(unknown)?;
+    match (chain, token) {
+        ("bsc", "native") => bnb_asset(agent).await,
+        ("bsc", token) if evm::is_address(token) => token_asset(agent, token).await,
+        ("bsc", _) => Err(unknown()),
+        (other, token) => {
+            let chain = evm::money_chain(other).map_err(|_| unknown())?;
+            let coin = money::coins(chain).into_iter().find(|c| c.token.unwrap_or("native") == token.to_lowercase()).ok_or_else(unknown)?;
+            money_asset(agent, chain, coin).await
+        }
     }
 }
 
-/// Every asset the agent may hold, with live balances: BNB, USDT, USDC, WBNB, its own token and
-/// tokens it bought. Assets that couldn't be read are listed in `unavailable`.
+/// Every asset the agent may hold, with live balances: on BNB Chain BNB, USDT, USDC, WBNB, its own
+/// token and tokens it bought, and the listed coins on Ethereum and Base. Assets that couldn't be
+/// read are listed in `unavailable`.
 pub async fn agent_assets(agent: &Agent) -> Result<(Vec<ResolvedAsset>, Vec<String>)> {
     let traded: Vec<String> = sqlx::query_scalar("select distinct symbol from trades where agent_id = $1 and side = 'buy' and ok = true").bind(&agent.id).fetch_all(db()).await?;
     let mut tokens: Vec<String> = vec![BSC.usdt.into(), BSC.usdc.into(), BSC.wrapped.into()];
@@ -89,13 +111,18 @@ pub async fn agent_assets(agent: &Agent) -> Result<(Vec<ResolvedAsset>, Vec<Stri
             keys.push(k);
         }
     }
+    for chain in MONEY_CHAINS.iter().filter(|c| c.key != "bsc") {
+        keys.extend(money::coins(chain).iter().map(|c| format!("{}:{}", chain.key, c.token.unwrap_or("native"))));
+    }
+    // All at once, so one slow network doesn't hold up the rest.
+    let read = futures_util::future::join_all(keys.iter().map(|k| tokio::time::timeout(std::time::Duration::from_secs(10), resolve_asset(agent, k)))).await;
     let mut resolved = vec![];
     let mut unavailable = vec![];
-    for k in keys {
-        match resolve_asset(agent, &k).await {
-            Ok(a) if a.balance > U256::ZERO => resolved.push(a),
-            Ok(_) => {}
-            Err(_) => unavailable.push(k),
+    for (k, r) in keys.into_iter().zip(read) {
+        match r {
+            Ok(Ok(a)) if a.balance > U256::ZERO => resolved.push(a),
+            Ok(Ok(_)) => {}
+            _ => unavailable.push(k),
         }
     }
     Ok((resolved, unavailable))
@@ -106,7 +133,7 @@ pub async fn withdrawable_assets(agent: &Agent) -> Result<Value> {
     let (assets, unavailable) = agent_assets(agent).await?;
     let list: Vec<Value> = assets
         .iter()
-        .map(|a| json!({ "key": a.key, "network": BSC.label, "symbol": a.symbol, "decimals": a.decimals, "balance": format_units(a.balance, a.decimals), "max": format_units(a.max, a.decimals), "note": a.note }))
+        .map(|a| json!({ "key": a.key, "network": a.chain.label, "symbol": a.symbol, "decimals": a.decimals, "balance": format_units(a.balance, a.decimals), "max": format_units(a.max, a.decimals), "note": a.note }))
         .collect();
     Ok(json!({ "assets": list, "unavailable": unavailable }))
 }
@@ -119,12 +146,17 @@ pub struct WithdrawInput {
     pub to: String,
 }
 
+/// The network an asset is on, as the signed message names it.
+pub fn network_of(asset: &str) -> &'static str {
+    asset.split_once(':').and_then(|(chain, _)| evm::money_chain(chain).ok()).map_or("unknown", |c| c.label)
+}
+
 /// The exact text the creator's wallet signs to authorize one withdrawal.
 pub fn withdrawal_message(agent: &Agent, input: &WithdrawInput, nonce: &str, issued_at: &str) -> String {
     [
         format!("Withdraw from Orvyn agent {} (${})", agent.name, agent.symbol),
         format!("Agent ID: {}", agent.id),
-        "Network: BNB Chain".into(),
+        format!("Network: {}", network_of(&input.asset)),
         format!("Asset: {}", input.asset),
         format!("Amount: {}", input.amount),
         format!("To: {}", input.to),
@@ -212,7 +244,7 @@ pub async fn prepare_withdrawal(agent: &Agent, input: &WithdrawInput) -> Result<
     check_amount(&asset, amount)?;
     let normalized = WithdrawInput { amount: format_units(amount, asset.decimals), ..input.clone() };
     let message = withdrawal_message(&agent, &normalized, &hex::encode(rand::random::<[u8; 16]>()), &crate::public::iso(chrono::Utc::now()));
-    Ok(json!({ "input": { "asset": normalized.asset, "amount": normalized.amount, "to": normalized.to }, "symbol": asset.symbol, "network": BSC.label, "message": message }))
+    Ok(json!({ "input": { "asset": normalized.asset, "amount": normalized.amount, "to": normalized.to }, "symbol": asset.symbol, "network": asset.chain.label, "message": message }))
 }
 
 /// Execute a withdrawal the creator signed (the grant verified with `verify_withdrawal_grant`;
@@ -235,15 +267,15 @@ pub async fn execute_withdrawal(agent: &Agent, requested_by: &str, input: &Withd
         if let Some(g) = grant {
             wallet = wallet.with_grant(g);
         }
-        let hash = if asset.key == "bsc:native" {
-            crate::wallets::agent_send_with(wallet, to, Default::default(), amount).await?
+        let token = asset.key.split_once(':').map_or("", |(_, t)| t);
+        let hash = if token == "native" {
+            crate::wallets::send_withdrawal(asset.chain, wallet, to, Default::default(), amount).await?
         } else {
-            if evm::bnb_balance(&agent.evm_address).await? == U256::ZERO {
-                return Err(Error::invalid("The agent has no BNB for gas."));
+            if evm::token_balance(asset.chain.key, NATIVE, &agent.evm_address).await? == U256::ZERO {
+                return Err(Error::invalid(format!("The agent has no {} on {} for the network fee.", asset.chain.native_symbol, asset.chain.label)));
             }
-            let token = evm::parse_address(asset.key.trim_start_matches("bsc:"))?;
             let data = evm::IERC20::transferCall { to, amount }.abi_encode();
-            crate::wallets::agent_send_with(wallet, token, data.into(), U256::ZERO).await?
+            crate::wallets::send_withdrawal(asset.chain, wallet, evm::parse_address(token)?, data.into(), U256::ZERO).await?
         };
         Ok(format!("{hash:#x}"))
     }

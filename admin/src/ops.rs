@@ -217,6 +217,32 @@ pub async fn privy_policy(print: bool) -> Result<()> {
     Ok(())
 }
 
+/// Put the current agent policy (PRIVY_AGENT_POLICY_ID) on agents' wallets made under an older one,
+/// so they can also send the owner's withdrawals on Ethereum and Base. Lists them unless `yes`.
+pub async fn attach_policy(yes: bool) -> Result<()> {
+    service::init_env()?;
+    let policy = env().privy_agent_policy_id.clone().context("PRIVY_AGENT_POLICY_ID isn't set")?;
+    let agents: Vec<(String, String, serde_json::Value)> = sqlx::query_as("select id, name, evm_wallet from agents where evm_wallet->>'custody' = 'privy' order by created_at").fetch_all(db()).await?;
+    if !yes {
+        println!("{} agent wallets would get policy {policy}. Run again with --yes to do it.", agents.len());
+        return Ok(());
+    }
+    let (mut done, mut failed) = (0, 0);
+    for (id, name, wallet) in agents {
+        match orvyn_core::wallets::attach_agent_policy(&wallet).await {
+            Ok(true) => done += 1,
+            Ok(false) => {}
+            Err(e) => {
+                failed += 1;
+                eprintln!("{id} ({name}): {}", e.message);
+            }
+        }
+    }
+    println!("{done} wallets now have policy {policy}; {failed} failed");
+    if failed > 0 { bail!("some wallets weren't updated; run it again") }
+    Ok(())
+}
+
 /// crates/core/migrations, found from the working directory (a checkout of the monorepo or of
 /// orvyn-core).
 fn migrations_dir() -> Result<PathBuf> {

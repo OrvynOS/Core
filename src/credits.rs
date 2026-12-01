@@ -1,10 +1,10 @@
 //! Orvyn credits: a dollar balance per signed-in account that pays for Orvyn inference (chat in the
 //! app, /v1/chat/completions, and agents set to the "orvyn" provider).
 //!
-//! People top up by sending BNB, USDT or USDC on BNB Chain from their own wallet (the account's
-//! address) to ORVYN_CREDITS_ADDRESS, then handing us the transaction hash: we read the transfer on
-//! chain and credit its dollar value once. BNB is valued at the median of Orvyn's price sources at
-//! that moment. Amounts are kept in micro-dollars (1 = $0.000001).
+//! People top up from their own wallet (the account's address) to ORVYN_CREDITS_ADDRESS, in BNB, USDT
+//! or USDC on BNB Chain, ETH, USDC or USDT on Ethereum, or ETH or USDC on Base. Then they hand us the
+//! transaction hash: once it has that chain's confirmations, we read the transfer on chain and credit
+//! its dollar value once. BNB and ETH are valued at the median of Orvyn's price sources at that moment. Amounts are kept in micro-dollars (1 = $0.000001).
 //!
 //! Orvyn API keys (`orv_sk_…`) let agents and tools spend the same balance. Only a SHA-256 of each
 //! key is stored; the key itself is shown once.
@@ -21,7 +21,8 @@ use sha2::{Digest, Sha256};
 use crate::db::{db, CreditEntry, InferenceKey};
 use crate::env::env;
 use crate::error::{Error, Result};
-use crate::evm::{self, BSC};
+use crate::evm::{self, EvmChain, BSC, MONEY_CHAINS};
+use crate::money;
 
 pub const MICRO: f64 = 1_000_000.0;
 /// The smallest top-up we credit.
@@ -37,6 +38,34 @@ pub fn usd(micro: i64) -> f64 {
 /// Where deposits go, if this server takes them.
 pub fn deposit_address() -> Option<String> {
     env().orvyn_credits_address.clone().map(|a| a.to_lowercase())
+}
+
+/// Where deposits are taken. Ethereum and Base only when the deposit address is an ordinary wallet:
+/// a contract's address on BNB Chain may not be Orvyn's anywhere else, so money sent there could be lost.
+pub async fn deposit_chains() -> Vec<&'static EvmChain> {
+    static ORDINARY: std::sync::OnceLock<(String, bool)> = std::sync::OnceLock::new();
+    let Some(to) = deposit_address() else { return vec![] };
+    let known = ORDINARY.get().filter(|(a, _)| *a == to).map(|(_, v)| *v);
+    let ordinary = match known {
+        Some(v) => v,
+        None => match evm::parse_address(&to).ok().map(|a| evm::bsc().get_code_at(a).into_future()) {
+            Some(read) => match read.await {
+                Ok(code) => {
+                    let _ = ORDINARY.set((to, code.is_empty()));
+                    code.is_empty()
+                }
+                // can't tell right now
+                Err(_) => false,
+            },
+            None => false,
+        },
+    };
+    MONEY_CHAINS.iter().copied().filter(|c| c.key == "bsc" || ordinary).collect()
+}
+
+async fn deposit_chain(key: &str) -> Result<&'static EvmChain> {
+    let chain = evm::money_chain(key)?;
+    if deposit_chains().await.iter().any(|c| c.key == chain.key) { Ok(chain) } else { Err(Error::unavailable(format!("Top-ups on {} aren't open.", chain.label))) }
 }
 
 pub async fn balance(account_id: &str) -> Result<i64> {
@@ -120,6 +149,14 @@ pub async fn summary(account_id: &str) -> Result<Value> {
     if let Some(a) = &orvyn {
         tokens.push(json!({ "symbol": crate::orvyn_token::SYMBOL, "address": a, "decimals": crate::orvyn_token::DECIMALS, "discountBps": crate::orvyn_token::DISCOUNT_BPS }));
     }
+    let chains: Vec<Value> = deposit_chains()
+        .await
+        .iter()
+        .map(|c| {
+            let tokens = if c.key == "bsc" { tokens.clone() } else { money::coins(c).iter().map(|x| json!({ "symbol": x.symbol, "address": x.token, "decimals": x.decimals })).collect() };
+            json!({ "key": c.key, "label": c.label, "chainId": c.chain_id, "tokens": tokens })
+        })
+        .collect();
     Ok(json!({
         "usd": usd(bal),
         "deposit": {
@@ -128,6 +165,8 @@ pub async fn summary(account_id: &str) -> Result<Value> {
             "chainId": BSC.chain_id,
             "minUsd": MIN_DEPOSIT_USD,
             "tokens": tokens,
+            // every chain deposits are taken on; the fields above are BNB Chain's
+            "chains": chains,
         },
         // Paying with $ORVYN costs 2.5% less; until it launches the app says so ("soon").
         "orvyn": { "live": orvyn.is_some(), "symbol": crate::orvyn_token::SYMBOL, "discountBps": crate::orvyn_token::DISCOUNT_BPS },
@@ -159,9 +198,19 @@ pub fn deposit_call(symbol: &str, amount: f64) -> Result<Value> {
     Ok(json!({ "to": token, "data": format!("0x{}", hex::encode(data)), "value": "0" }))
 }
 
+/// The wallet call for a top-up on any chain deposits are taken on: (its chain id, the call).
+pub async fn deposit_call_on(account_id: &str, chain_key: &str, symbol: &str, amount: &str) -> Result<crate::billing::Calls> {
+    let chain = deposit_chain(chain_key).await?;
+    let to = deposit_address().ok_or_else(|| Error::unavailable("Credit top-ups aren't open yet."))?;
+    if money::coin(chain, symbol)?.token.is_some() && !amount.trim().parse::<f64>().is_ok_and(|a| (MIN_DEPOSIT_USD..=100_000.0).contains(&a)) {
+        return Err(Error::invalid(format!("Top up at least ${MIN_DEPOSIT_USD}, and at most $100,000.")));
+    }
+    money::send_call(chain_key, symbol, amount, account_id, &to)
+}
+
 /// Credit a deposit: the transaction must be from the account's own address to the deposit
-/// address, in BNB, USDT or USDC, and each transaction counts once.
-pub async fn record_deposit(account_id: &str, tx_hash: &str) -> Result<CreditEntry> {
+/// address, on a chain deposits are taken on and in a coin taken there. Each transaction counts once.
+pub async fn record_deposit(account_id: &str, tx_hash: &str, chain_key: &str) -> Result<CreditEntry> {
     if !TX_HASH.is_match(tx_hash) {
         return Err(Error::invalid("That isn't a transaction hash."));
     }
@@ -174,16 +223,17 @@ pub async fn record_deposit(account_id: &str, tx_hash: &str) -> Result<CreditEnt
     if let Some(seen) = sqlx::query_as::<_, CreditEntry>("select * from credit_ledger where tx_hash = $1").bind(&hash).fetch_optional(db()).await? {
         return if seen.account_id == account { Ok(seen) } else { Err(Error::conflict("That transaction was already credited.")) };
     }
+    let chain = deposit_chain(chain_key).await?;
     let h: B256 = hash.parse().map_err(|_| Error::invalid("That isn't a transaction hash."))?;
-    let receipt = crate::wallets::receipt_of(h).await?.ok_or_else(|| Error::conflict("The transaction isn't on chain yet. Try again in a few seconds."))?;
+    let receipt = crate::wallets::confirmed_receipt(chain, h).await?.ok_or_else(|| Error::conflict(format!("{} hasn't confirmed that transaction yet. Try again in a few seconds.", chain.label)))?;
     if !receipt.status() {
         return Err(Error::invalid("That transaction failed on chain."));
     }
     let from = evm::parse_address(&account)?;
     let to_addr = evm::parse_address(&to)?;
     let (mut symbol, mut amount) = (None, U256::ZERO);
-    let orvyn = crate::orvyn_token::contract();
-    let accepted: Vec<(&str, &str)> = [(BSC.usdt, "USDT"), (BSC.usdc, "USDC")].into_iter().chain(orvyn.as_deref().map(|a| (a, crate::orvyn_token::SYMBOL))).collect();
+    let orvyn = crate::orvyn_token::contract().filter(|_| chain.key == "bsc");
+    let accepted: Vec<(&str, &str)> = money::coins(chain).into_iter().filter_map(|c| Some((c.token?, c.symbol))).chain(orvyn.as_deref().map(|a| (a, crate::orvyn_token::SYMBOL))).collect();
     for log in receipt.inner.logs() {
         let Some(s) = accepted.iter().copied().find(|(a, _)| a.eq_ignore_ascii_case(&format!("{:#x}", log.address()))) else { continue };
         if let Ok(ev) = evm::IERC20::Transfer::decode_log_data(log.data()) {
@@ -194,21 +244,21 @@ pub async fn record_deposit(account_id: &str, tx_hash: &str) -> Result<CreditEnt
         }
     }
     if symbol.is_none() {
-        if let Ok(Some(tx)) = evm::bsc().get_transaction_by_hash(h).await {
+        if let Ok(Some(tx)) = evm::provider(chain.key)?.get_transaction_by_hash(h).await {
             use alloy::consensus::Transaction as _;
             use alloy::network::TransactionResponse as _;
             if tx.from() == from && tx.to() == Some(to_addr) && tx.value() > U256::ZERO {
-                symbol = Some("BNB");
+                symbol = Some(chain.native_symbol);
                 amount = tx.value();
             }
         }
     }
     let Some(symbol) = symbol.filter(|_| amount > U256::ZERO) else {
-        return Err(Error::invalid("That transaction doesn't send BNB, USDT, USDC or $ORVYN from your wallet to Orvyn's deposit address."));
+        return Err(Error::invalid(format!("That {} transaction doesn't send a coin Orvyn takes from your wallet to its deposit address.", chain.label)));
     };
-    let units = evm::from_units(amount, 18);
-    let usd_value = if symbol == "BNB" {
-        let price = crate::price::sources_median("BNB / USD").await.ok_or_else(|| Error::unavailable("Can't price BNB right now. Try again in a minute; your deposit is safe."))?;
+    let units = evm::from_units(amount, money::coin(chain, symbol).map_or(18, |c| c.decimals));
+    let usd_value = if symbol == chain.native_symbol {
+        let price = crate::price::sources_median(&format!("{symbol} / USD")).await.ok_or_else(|| Error::unavailable(format!("Can't price {symbol} right now. Try again in a minute; your deposit is safe.")))?;
         units * price
     } else if symbol == crate::orvyn_token::SYMBOL {
         units * crate::orvyn_token::usd_price().await.map_err(|_| Error::unavailable("Can't price $ORVYN right now. Try again in a minute; your deposit is safe."))?
@@ -221,7 +271,7 @@ pub async fn record_deposit(account_id: &str, tx_hash: &str) -> Result<CreditEnt
     // $ORVYN costs 2.5% less: its market value buys more credit.
     let credited = if symbol == crate::orvyn_token::SYMBOL { crate::orvyn_token::credits_for(usd_value) } else { usd_value };
     let micro = (credited * MICRO).floor() as i64;
-    apply(&account, micro, json!({ "kind": "deposit", "txHash": hash, "token": symbol, "amount": format!("{units}") })).await?;
+    apply(&account, micro, json!({ "kind": "deposit", "txHash": hash, "token": if chain.key == "bsc" { symbol.to_string() } else { format!("{symbol} on {}", chain.label) }, "amount": format!("{units}") })).await?;
     Ok(sqlx::query_as("select * from credit_ledger where tx_hash = $1").bind(&hash).fetch_one(db()).await?)
 }
 

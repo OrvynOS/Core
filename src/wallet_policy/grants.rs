@@ -22,7 +22,7 @@ pub struct OwnerGrant {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Withdrawal {
-    /// "bsc:native" or "bsc:0x<token>" (lowercase).
+    /// "<chain>:native" or "<chain>:0x<token>" (lowercase).
     pub asset: String,
     pub to: String,
     /// In the asset's smallest unit.
@@ -46,6 +46,12 @@ fn field<'a>(lines: &[&'a str], name: &str) -> Result<&'a str> {
 static DECIMALS: LazyLock<Mutex<HashMap<String, u8>>> = LazyLock::new(Default::default);
 
 async fn decimals_of(asset: &str) -> Result<u8> {
+    if let Some((key, token)) = asset.split_once(':').filter(|(k, _)| *k != "bsc") {
+        // Ethereum and Base: only the listed coins.
+        let chain = evm::money_chain(key).ok();
+        let coin = chain.and_then(|c| crate::money::coins(c).into_iter().find(|x| x.token.unwrap_or("native") == token));
+        return coin.map(|c| c.decimals).ok_or_else(|| grant_error(format!("unsupported asset {asset}")));
+    }
     if asset == "bsc:native" {
         return Ok(18);
     }
@@ -85,7 +91,9 @@ pub fn check_grant_text(message: &str, agent_id: &str, now_ms: i64) -> Result<()
     if field(&lines, "Agent ID")? != agent_id {
         return Err(grant_error("the signed withdrawal is for another agent"));
     }
-    if field(&lines, "Network")? != "BNB Chain" {
+    // The network it names has to be the one its asset is on.
+    let network = field(&lines, "Asset").map_or("BNB Chain", crate::withdraw::network_of);
+    if field(&lines, "Network")? != network {
         return Err(grant_error("the signed withdrawal is for another network"));
     }
     let issued = chrono::DateTime::parse_from_rfc3339(field(&lines, "Issued At")?).map(|t| t.timestamp_millis());

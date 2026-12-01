@@ -319,14 +319,18 @@ pub async fn create_aster_signer_wallet(agent_id: &str) -> Result<WalletMetadata
 
 /// Fill in nonce, gas and fees for a call from `from` on BNB Chain.
 pub async fn prepare(from: &str, to: Address, data: Bytes, value: U256) -> Result<TxRequest> {
-    let p = evm::bsc();
+    prepare_on(&evm::BSC, from, to, data, value).await
+}
+
+async fn prepare_on(chain: &evm::EvmChain, from: &str, to: Address, data: Bytes, value: U256) -> Result<TxRequest> {
+    let p = evm::provider(chain.key)?;
     let from = evm::parse_address(from)?;
     let nonce = p.get_transaction_count(from).pending().await.map_err(rpc_error)?;
     let call = TransactionRequest::default().from(from).to(to).input(data.clone().into()).value(value);
     let gas = p.estimate_gas(call).await.map_err(rpc_error)?;
     let fees = p.estimate_eip1559_fees().await.map_err(rpc_error)?;
     Ok(TxRequest {
-        chain_id: evm::BSC.chain_id,
+        chain_id: chain.chain_id,
         to: Some(to),
         value,
         data,
@@ -361,6 +365,20 @@ pub async fn agent_send(agent_id: &str, evm_wallet: &Value, to: Address, data: B
 pub async fn agent_send_with(wallet: GuardedWallet, to: Address, data: Bytes, value: U256) -> Result<B256> {
     let tx = prepare(&wallet.address(), to, data, value).await?;
     send_and_wait(&wallet, &tx).await
+}
+
+/// Send the owner's withdrawal from an agent's wallet on any chain Orvyn holds money on. Once it's
+/// been broadcast it counts as sent, even if it's slow to confirm; only a revert is a failure.
+pub async fn send_withdrawal(chain: &evm::EvmChain, wallet: GuardedWallet, to: Address, data: Bytes, value: U256) -> Result<B256> {
+    let tx = prepare_on(chain, &wallet.address(), to, data, value).await?;
+    let signed = wallet.sign_transaction(&tx).await?;
+    let raw = hex::decode(signed.trim_start_matches("0x")).map_err(|_| Error::internal("bad signed transaction"))?;
+    let pending = evm::provider(chain.key)?.send_raw_transaction(&raw).await.map_err(rpc_error)?;
+    let hash = *pending.tx_hash();
+    match pending.with_timeout(Some(Duration::from_secs(90))).get_receipt().await {
+        Ok(r) if !r.status() => Err(Error::internal(format!("transaction reverted ({hash})"))),
+        _ => Ok(hash),
+    }
 }
 
 /// Approve `spender` for at least `amount` of `token` from the agent's wallet, if needed.
@@ -408,6 +426,26 @@ pub async fn send_from_key_with_gas(key: &str, to: Address, data: Bytes, value: 
         return Err(Error::internal(format!("transaction reverted ({hash})")));
     }
     Ok(hash)
+}
+
+/// Put the current agent policy (PRIVY_AGENT_POLICY_ID) on a wallet made under an older one.
+/// Returns false for wallets Privy doesn't hold.
+pub async fn attach_agent_policy(evm_wallet: &Value) -> Result<bool> {
+    let WalletMetadata::Privy { wallet_id, .. } = WalletMetadata::from_value(evm_wallet)? else { return Ok(false) };
+    let policy = env().privy_agent_policy_id.as_deref().ok_or_else(|| Error::unavailable("PRIVY_AGENT_POLICY_ID is not set"))?;
+    privy_signed(reqwest::Method::PATCH, &format!("/v1/wallets/{wallet_id}"), json!({ "policy_ids": [policy] }), None).await?;
+    Ok(true)
+}
+
+/// The receipt of a transaction on a chain, once it has that chain's confirmations.
+pub async fn confirmed_receipt(chain: &evm::EvmChain, hash: B256) -> Result<Option<alloy::rpc::types::TransactionReceipt>> {
+    let p = evm::provider(chain.key)?;
+    let Some(receipt) = p.get_transaction_receipt(hash).await.map_err(rpc_error)? else { return Ok(None) };
+    if chain.confirmations <= 1 {
+        return Ok(Some(receipt));
+    }
+    let latest = p.get_block_number().await.map_err(rpc_error)?;
+    Ok(receipt.block_number.is_some_and(|b| latest + 1 >= b + chain.confirmations).then_some(receipt))
 }
 
 /// The receipt of a transaction (logs included).

@@ -154,5 +154,5 @@ async fn gateway_credits_chat_and_keys() {
     assert_eq!(call["to"], "0x55d398326f99059ff775485246999027b3197955");
     assert!(call["data"].as_str().unwrap().starts_with("0xa9059cbb00000000000000000000000000000000000000000000000000000000000000cc"));
     assert_eq!(credits::deposit_call("USDT", 0.5).unwrap_err().kind, Kind::Invalid);
-    assert_eq!(credits::record_deposit(ME, "0x1234").await.unwrap_err().kind, Kind::Invalid);
+    assert_eq!(credits::record_deposit(ME, "0x1234", "bsc").await.unwrap_err().kind, Kind::Invalid);
 }

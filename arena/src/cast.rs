@@ -1,6 +1,6 @@
-//! The cast: eight original characters who race in Ace and lead decks in Kizuna. Their art and
-//! voices are generated once (see `scripts/arena-art.mjs`); the descriptions here are what the
-//! generator is told, so the art, the voice and the game stay the same person.
+//! The cast: eight original characters who race in Ace and lead decks in Kizuna. Their art is
+//! drawn and their voices synthesized by code in `apps/web/art`; the descriptions here are the
+//! brief, so the art, the voice and the game stay the same person.
 
 use serde::Serialize;
 
@@ -12,9 +12,9 @@ pub struct Character {
     pub house: &'static str,
     pub title: &'static str,
     pub bio: &'static str,
-    /// What the art generator draws.
+    /// How they look.
     pub look: &'static str,
-    /// How the voice sounds (for the voice generator).
+    /// How they sound.
     pub voice: &'static str,
     /// The car they race in Ace by default.
     pub car: &'static str,
@@ -39,7 +39,7 @@ pub const CAST: &[Character] = &[
         house: "ember",
         title: "The Crimson Comet",
         bio: "A former street racer who never learned to lift. Loud, warm, and impossible to shake off your bumper.",
-        look: "young woman, 20s, short spiky crimson hair with one gold streak, amber eyes, confident grin, black racing jacket with red panels, fingerless gloves",
+        look: "young woman, 20s, short spiky crimson hair with one white streak, amber eyes, confident grin, black racing jacket with red panels, fingerless gloves",
         voice: "bright, energetic young woman, playful and fearless",
         car: "kestrel-s",
         lines: &[("select", "Let's light it up!"), ("start", "Don't blink, you'll miss me."), ("overtake", "Too slow!"), ("win", "That's how a comet burns!"), ("lose", "Next time I'm not holding back."), ("burst", "Crimson Overdrive!")],
@@ -116,7 +116,7 @@ pub const CAST: &[Character] = &[
         house: "terra",
         title: "Song of the Mountain",
         bio: "Grew up on the mountain passes, drives by feel and sings to her car. Kind until the last lap.",
-        look: "young woman, early 20s, wavy chestnut hair in a side braid with small leaf clips, warm green eyes, earthy olive racing jacket with gold-brown accents, bright smile",
+        look: "young woman, early 20s, wavy chestnut hair in a side braid with small leaf clips, warm green eyes, earthy olive racing jacket with clay accents, bright smile",
         voice: "warm, sweet young woman, gentle but determined",
         car: "ronin-gtx",
         lines: &[("select", "Let's go for a drive!"), ("start", "Breathe in, then go."), ("overtake", "Sorry, sorry!"), ("win", "The mountain sang for me today."), ("lose", "That was a beautiful race."), ("burst", "Earthsong!")],

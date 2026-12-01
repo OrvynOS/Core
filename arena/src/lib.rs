@@ -11,6 +11,7 @@ pub mod ace;
 pub mod cast;
 pub mod kizuna;
 pub mod rng;
+pub mod tcg;
 #[cfg(target_arch = "wasm32")]
 pub mod wasm;
 
@@ -21,5 +22,6 @@ pub fn catalog() -> serde_json::Value {
         "tracks": ace::TRACKS.iter().map(|t| serde_json::json!({ "id": t.id, "name": t.name, "scene": t.scene, "blurb": t.blurb, "laps": t.laps })).collect::<Vec<_>>(),
         "cast": cast::CAST,
         "kizuna": kizuna::catalog(),
+        "tcg": tcg::catalog(),
     })
 }

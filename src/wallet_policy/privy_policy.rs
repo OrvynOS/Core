@@ -2,7 +2,7 @@
 //! inside its enclave, so a bug that skipped the guard still couldn't sign just anything. Privy
 //! refuses whatever no ALLOW rule matches.
 //!
-//! - Transactions on BNB Chain only (chain id 56), and only:
+//! - Transactions on BNB Chain (chain id 56), and only:
 //!   - calls to Orvyn's registry, four.meme's TokenManager2, the ERC-8004 registry and the trading
 //!     contracts (PancakeSwap, Uniswap, Flap), Aster's vault, OrvynPay, the shielded pool, Venus
 //!     and Orvyn RNG;
@@ -10,6 +10,8 @@
 //!   - `transfer` (any token) and plain BNB sends: owner-signed withdrawals. Privy can't check the
 //!     owner's signature, so only the guard enforces that; these rules stop a token's funds from
 //!     being approved or routed anywhere else.
+//! - Transactions on Ethereum and Base: only plain ETH sends, and `transfer` on USDC or USDT. Both are
+//!   owner-signed withdrawals, which the guard checks. No approvals and no other calls.
 //! - Typed data: Permit2 on BNB Chain (x402), and Aster account actions (chain 56, no verifying contract).
 //! - Messages: up to 4 KB (OrvynID proofs, four.meme sign-in).
 //! - Never: key export, raw hash signing, EIP-7702.
@@ -93,7 +95,18 @@ pub fn agent_policy_rules() -> Vec<Value> {
     let mut transfer = cond("ethereum_calldata", "transfer.amount", "gte", json!("0"));
     transfer["abi"] = abi("transfer", "to", "amount");
     let no_value = || cond("ethereum_transaction", "value", "eq", json!("0"));
-    vec![
+    let mut money = vec![];
+    for chain in crate::evm::MONEY_CHAINS.iter().filter(|c| c.key != "bsc") {
+        let on = || cond("ethereum_transaction", "chain_id", "eq", json!(chain.chain_id.to_string()));
+        let tokens: Vec<&str> = crate::money::coins(chain).iter().filter_map(|c| c.token).collect();
+        money.push(rule(
+            &format!("{} token withdrawals (owner-signed)", chain.label),
+            "eth_signTransaction",
+            vec![on(), no_value(), cond("ethereum_transaction", "to", "in", json!(both(tokens.into_iter().map(Some)))), transfer.clone()],
+        ));
+        money.push(rule(&format!("{} ETH withdrawals (owner-signed)", chain.label), "eth_signTransaction", vec![on(), cond("ethereum_transaction", "data_byte_length", "eq", json!("0"))]));
+    }
+    let mut rules = vec![
         rule("Orvyn contracts and trading venues", "eth_signTransaction", vec![on_bsc(), cond("ethereum_transaction", "to", "in", json!(contracts))]),
         // Privy rule names are under 50 characters.
         rule("Approvals: Permit2, registry, trading venues", "eth_signTransaction", vec![on_bsc(), no_value(), approve]),
@@ -110,7 +123,9 @@ pub fn agent_policy_rules() -> Vec<Value> {
             vec![cond("ethereum_typed_data_domain", "chainId", "eq", json!(ACCOUNT_CHAIN_ID.to_string())), cond("ethereum_typed_data_domain", "verifyingContract", "eq", json!(ZERO))],
         ),
         rule("Short messages (OrvynID, four.meme sign-in)", "personal_sign", vec![cond("message", "byte_length", "lte", json!("4096"))]),
-    ]
+    ];
+    rules.extend(money);
+    rules
 }
 
 /// Privy wallet policy for each agent's Aster API wallet: Aster API request signatures only

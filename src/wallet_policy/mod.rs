@@ -2,7 +2,8 @@
 //!
 //! - guard.rs: the gate in front of every agent wallet (held agents, rate limit, rules, daily caps,
 //!   owner grants used once, the wallet_log).
-//! - rules.rs: transactions, messages and typed data on BNB Chain, delegating to x402, trade, aster,
+//! - rules.rs: transactions, messages and typed data on BNB Chain (and, on Ethereum and Base, only
+//!   withdrawals the owner signed), delegating to x402, trade, aster,
 //!   orvynpay, venus and rng.
 //! - spend.rs: daily caps; grants.rs: owner-signed withdrawals; config.rs: addresses and caps.
 

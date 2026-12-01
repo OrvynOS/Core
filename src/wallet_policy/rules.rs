@@ -1,5 +1,6 @@
-//! What an agent's wallet may sign, on BNB Chain only. Checked before every signature goes to Privy
-//! (guard.rs).
+//! What an agent's wallet may sign. Checked before every signature goes to Privy (guard.rs).
+//! Everything below is on BNB Chain. On Ethereum and Base there's exactly one thing a wallet may do:
+//! the owner's signed withdrawal of ETH, USDC or USDT.
 //!
 //! Transactions:
 //! - BNB and token transfers: only where the owner signed a withdrawal to (grants.rs), exactly.
@@ -132,7 +133,9 @@ fn check_registry_call(data: &[u8], value: U256, agent: &EvmAgent, spends: &mut 
 pub async fn check_evm_transaction(tx: &TxRequest, agent: &EvmAgent, grant: Option<&OwnerGrant>) -> Result<Checked> {
     let c = cfg();
     if tx.chain_id != c.chain_id {
-        return Err(refuse(format!("only BNB Chain (56) is supported, not {}", tx.chain_id)));
+        let chain = crate::evm::money_chain_by_id(tx.chain_id).filter(|x| x.key != "bsc");
+        let chain = chain.ok_or_else(|| refuse(format!("only BNB Chain (56) is supported, not {}", tx.chain_id)))?;
+        return check_money_withdrawal(chain, tx, agent, grant).await;
     }
     let Some(to_addr) = tx.to else { return Err(refuse("contract creation isn't allowed")) };
     if tx.has_authorization_list {
@@ -247,6 +250,32 @@ pub async fn check_evm_transaction(tx: &TxRequest, agent: &EvmAgent, grant: Opti
             Err(refuse("token transfers may only go where the owner signed a withdrawal to"))
         }
         other => Err(refuse(format!("{} isn't allowed", erc20_name(&other)))),
+    }
+}
+
+/// Ethereum and Base: a plain ETH transfer, or exactly `transfer` on a listed coin, and only where the
+/// owner signed this withdrawal: this chain, this coin, this recipient, this amount.
+async fn check_money_withdrawal(chain: &crate::evm::EvmChain, tx: &TxRequest, agent: &EvmAgent, grant: Option<&OwnerGrant>) -> Result<Checked> {
+    let only = || refuse(format!("on {} an agent may only send a withdrawal its owner signed", chain.label));
+    let to = addr(&tx.to.ok_or_else(only)?);
+    if tx.has_authorization_list {
+        return Err(refuse("EIP-7702 authorizations aren't allowed"));
+    }
+    let (asset, recipient, amount) = if tx.data.is_empty() {
+        (format!("{}:native", chain.key), to, tx.value)
+    } else {
+        let call = Erc20::transferCall::abi_decode(&tx.data).map_err(|_| only())?;
+        // exactly this call: no extra bytes, no ETH attached, and only a coin Orvyn holds there
+        if call.abi_encode() != tx.data[..] || tx.value != U256::ZERO || crate::money::coin_at(chain, &to).is_none() {
+            return Err(only());
+        }
+        (format!("{}:{to}", chain.key), addr(&call.to), call.amount)
+    };
+    match granted_withdrawal(grant, agent).await? {
+        Some(w) if w.asset == asset && w.to == recipient && w.amount == amount && amount > U256::ZERO => {
+            Ok(Checked { summary: format!("withdrawal of {amount} {asset} to {recipient}, signed by owner"), spends: Spends::new(), grant_nonce: Some(w.nonce) })
+        }
+        _ => Err(only()),
     }
 }
 

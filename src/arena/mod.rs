@@ -21,6 +21,7 @@ pub mod ace;
 pub mod kizuna;
 pub mod lobby;
 pub mod stakes;
+pub mod tcg;
 
 pub use lobby::{create_lobby, join_lobby, leave_lobby, lobbies, match_for, quick, start_lobby, LobbyOptions, SeatConfig};
 
@@ -40,7 +41,7 @@ use crate::error::{Error, Result};
 
 pub use orvyn_arena as rules;
 
-pub const GAMES: &[&str] = &["ace", "kizuna"];
+pub const GAMES: &[&str] = &["ace", "kizuna", "tcg"];
 /// Held while a lobby's seats are read, changed and written back, so two changes at once can't undo
 /// each other (the API runs as one instance).
 pub(crate) static SEATS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -52,7 +53,7 @@ pub const START_RATING: i32 = 1000;
 pub const FUNDING_MINUTES: i64 = 10;
 
 pub(crate) fn game_ok(game: &str) -> Result<()> {
-    if GAMES.contains(&game) { Ok(()) } else { Err(Error::invalid("game must be ace or kizuna")) }
+    if GAMES.contains(&game) { Ok(()) } else { Err(Error::invalid("game must be ace, kizuna or tcg")) }
 }
 
 // ---------- Orvyn ID (players) ----------
@@ -71,7 +72,7 @@ pub struct Player {
 
 static HANDLE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[a-z0-9_]{3,20}$").unwrap());
 pub(crate) static PAINT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^#[0-9a-fA-F]{6}$").unwrap());
-const RESERVED: &[&str] = &["orvyn", "vyn", "admin", "support", "official", "system", "bot", "bots", "ace", "kizuna", "moderator", "staff"];
+const RESERVED: &[&str] = &["orvyn", "vyn", "admin", "support", "official", "system", "bot", "bots", "ace", "kizuna", "tcg", "moderator", "staff"];
 
 /// A handle as it's stored, or why it can't be one.
 pub fn clean_handle(h: &str) -> Result<String> {
@@ -427,6 +428,10 @@ pub async fn finish_match(id: &str, places: &[(usize, u32)], winner_seat: Option
             sqlx::query("update arena_match_players set place = $3 where match_id = $1 and account_id = $2").bind(id).bind(&a).bind(*place as i32).execute(db()).await?;
         }
     }
+    // Orvyn TCG ranks PLAY matches only
+    if m.game == "tcg" && !tcg::ranked(&m) {
+        return Ok(row);
+    }
     // ratings: each person against the average of everyone else in the field
     let k = if m.mode == "bot" { 20.0 } else { 32.0 };
     let field: Vec<(Option<String>, i32, u32)> = {
@@ -567,6 +572,9 @@ pub fn start_background() {
                 if n % 5 == 0 {
                     if let Err(e) = stakes::sweep().await {
                         eprintln!("[arena] sweep: {}", e.message);
+                    }
+                    if let Err(e) = tcg::sweep().await {
+                        eprintln!("[tcg] sweep: {}", e.message);
                     }
                     if let Err(e) = lobby::sweep_quick().await {
                         eprintln!("[arena] quick sweep: {}", e.message);

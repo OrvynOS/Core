@@ -37,6 +37,8 @@ async fn seat_for(game: &str, p: &Player, seat: usize, cfg: &SeatConfig) -> Resu
         rules::ace::car(&car).ok_or_else(|| Error::invalid("Pick a car from the garage."))?;
         s.car = Some(car);
         s.paint = Some(cfg.paint.clone().filter(|c| PAINT.is_match(c)).unwrap_or_else(|| p.paint.clone()));
+    } else if game == "tcg" {
+        s.deck = Some(super::tcg::deck_for(&p.account_id, cfg.deck_id.as_deref()).await?);
     } else {
         let leader = cfg.leader.clone().unwrap_or_else(|| p.character.clone());
         s.deck = Some(kizuna::deck_for(&p.account_id, &leader, cfg.deck_id.as_deref()).await?);
@@ -82,8 +84,9 @@ async fn lobby_reply(m: &MatchRow, account: &str) -> Result<Value> {
 pub async fn create_lobby(account: &str, o: LobbyOptions<'_>, cfg: &SeatConfig) -> Result<Value> {
     super::game_ok(o.game)?;
     let p = require_player(account).await?;
-    let seats = if o.game == "kizuna" { 2 } else { o.seats.clamp(2, 6) };
+    let seats = if o.game != "ace" { 2 } else { o.seats.clamp(2, 6) };
     let stake = match o.stake_usd {
+        Some(_) if o.game == "tcg" => return Err(Error::invalid("Orvyn TCG is always free.")),
         Some(usd) => {
             if !stakes::enabled() {
                 return Err(Error::unavailable("Staked matches aren't open yet."));
@@ -157,6 +160,7 @@ pub async fn leave_lobby(id: &str, account: &str) -> Result<()> {
             Ok(())
         }
         "waiting" | "funding" => Err(Error::conflict("Your stake is in. If the match doesn't start in time, every stake is returned.")),
+        "live" if m.game == "tcg" => super::tcg::concede(id, account).await,
         "live" if m.game == "kizuna" => {
             kizuna::act(id, account, rules::kizuna::Action::Concede).await?;
             Ok(())
@@ -172,7 +176,7 @@ pub async fn start_lobby(id: &str, account: &str) -> Result<Value> {
     if m.config["host"].as_str() != Some(account) {
         return Err(Error::forbidden("Only the host can start."));
     }
-    if m.status != "waiting" || m.token.is_some() {
+    if m.status != "waiting" || m.token.is_some() || m.game != "ace" {
         return Err(Error::conflict("This lobby can't be started now."));
     }
     let m = fill_with_bots(&m).await?;
@@ -213,7 +217,8 @@ pub async fn quick(account: &str, game: &str, cfg: &SeatConfig) -> Result<Value>
     let _finding = FINDING.lock().await;
     let p = require_player(account).await?;
     let open: Vec<MatchRow> = sqlx::query_as(
-        "select * from arena_matches where game = $1 and status = 'waiting' and token is null and coalesce((config->>'quick')::boolean, false) and created_by <> $2 order by created_at limit 5",
+        "select * from arena_matches where game = $1 and status = 'waiting' and token is null and coalesce((config->>'quick')::boolean, false) and created_by <> $2
+         and (game <> 'tcg' or created_at > now() - interval '90 seconds') order by created_at limit 5",
     )
     .bind(game)
     .bind(&p.account_id)
@@ -225,7 +230,8 @@ pub async fn quick(account: &str, game: &str, cfg: &SeatConfig) -> Result<Value>
         }
     }
     let mine: Option<MatchRow> = sqlx::query_as(
-        "select * from arena_matches where game = $1 and status = 'waiting' and token is null and coalesce((config->>'quick')::boolean, false) and created_by = $2 order by created_at desc limit 1",
+        "select * from arena_matches where game = $1 and status = 'waiting' and token is null and coalesce((config->>'quick')::boolean, false) and created_by = $2
+         and (game <> 'tcg' or created_at > now() - interval '90 seconds') order by created_at desc limit 1",
     )
     .bind(game)
     .bind(&p.account_id)
@@ -245,7 +251,8 @@ pub async fn quick(account: &str, game: &str, cfg: &SeatConfig) -> Result<Value>
 pub async fn expire(id: &str, why: &str) -> Result<()> {
     let _seats = super::SEATS.lock().await;
     let m = get_match(id).await?.ok_or_else(|| Error::not_found("No such match."))?;
-    if m.token.is_none() && m.status == "waiting" {
+    // a bot match left unfinished is closed the same way
+    if m.token.is_none() && (m.status == "waiting" || m.mode == "bot") {
         cancel_match(id, why).await?;
     }
     Ok(())

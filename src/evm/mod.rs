@@ -1,6 +1,8 @@
-//! BNB Smart Chain: the chain table, RPC clients, token reads, units, and signature checks.
-//! Orvyn runs on BNB Chain only; the table keeps its shape (keyed by chain key) so integrations
-//! take a chain the same way, but "bsc" is the only entry.
+//! The chain table, RPC clients, token reads, units, and signature checks.
+//!
+//! Two lists, on purpose. `EVM_CHAINS` is where Orvyn runs (trading, hosting, jobs, the marketplace
+//! and stakes): BNB Chain only. `MONEY_CHAINS` is where people and agents can also hold, receive and
+//! send money (`crate::money`): BNB Chain, Ethereum and Base.
 //!
 //! Sending from an agent's wallet lives in `crate::wallets` (it goes through the wallet policy).
 
@@ -29,7 +31,13 @@ pub struct EvmChain {
     /// Wrapped native token.
     pub wrapped: &'static str,
     pub usdc: &'static str,
+    /// Empty where there's no official USDT.
     pub usdt: &'static str,
+    /// USDC's and USDT's decimals here.
+    pub stable_decimals: u8,
+    /// How many blocks a payment to Orvyn waits for (1: the block it's in).
+    pub confirmations: u64,
+    pub explorer: &'static str,
 }
 
 /// The address integrations use for the native coin.
@@ -49,9 +57,60 @@ pub const BSC: EvmChain = EvmChain {
     // Binance-Peg, both 18 decimals.
     usdc: "0x8ac76a51cc950d9822d68b83fe1ad97b32cd580d",
     usdt: "0x55d398326f99059ff775485246999027b3197955",
+    stable_decimals: 18,
+    confirmations: 1,
+    explorer: "https://bscscan.com",
 };
 
+pub const ETHEREUM: EvmChain = EvmChain {
+    key: "ethereum",
+    label: "Ethereum",
+    chain_id: 1,
+    default_rpc: "https://ethereum-rpc.publicnode.com",
+    kyber: "ethereum",
+    dexscreener: "ethereum",
+    geckoterminal: "eth",
+    goplus: "1",
+    native_symbol: "ETH",
+    wrapped: "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2",
+    usdc: "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+    usdt: "0xdac17f958d2ee523a2206206994597c13d831ec7",
+    stable_decimals: 6,
+    confirmations: 4,
+    explorer: "https://etherscan.io",
+};
+
+pub const BASE: EvmChain = EvmChain {
+    key: "base",
+    label: "Base",
+    chain_id: 8453,
+    default_rpc: "https://base-rpc.publicnode.com",
+    kyber: "base",
+    dexscreener: "base",
+    geckoterminal: "base",
+    goplus: "8453",
+    native_symbol: "ETH",
+    wrapped: "0x4200000000000000000000000000000000000006",
+    usdc: "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+    usdt: "",
+    stable_decimals: 6,
+    confirmations: 10,
+    explorer: "https://basescan.org",
+};
+
+/// Where Orvyn runs.
 pub const EVM_CHAINS: &[&EvmChain] = &[&BSC];
+
+/// Where money can be held, received and sent. Nothing else happens on the others.
+pub const MONEY_CHAINS: &[&EvmChain] = &[&BSC, &ETHEREUM, &BASE];
+
+pub fn money_chain(key: &str) -> Result<&'static EvmChain> {
+    MONEY_CHAINS.iter().copied().find(|c| c.key == key).ok_or_else(|| Error::invalid(format!("Unknown network: {key}")))
+}
+
+pub fn money_chain_by_id(chain_id: u64) -> Option<&'static EvmChain> {
+    MONEY_CHAINS.iter().copied().find(|c| c.chain_id == chain_id)
+}
 
 pub fn evm_chain(key: &str) -> Result<&'static EvmChain> {
     EVM_CHAINS
@@ -82,18 +141,19 @@ pub fn rpc_url(chain_key: &str) -> String {
     let var = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
     var(&format!("EVM_RPC_{}", chain_key.to_uppercase()))
         .or_else(|| if chain_key == "bsc" { crate::env::env().bsc_rpc_url.clone() } else { None })
-        .unwrap_or_else(|| evm_chain(chain_key).map(|c| c.default_rpc.to_string()).unwrap_or_default())
+        .unwrap_or_else(|| money_chain(chain_key).map(|c| c.default_rpc.to_string()).unwrap_or_default())
 }
 
 /// A read client for the chain (cached).
 pub fn provider(chain_key: &str) -> Result<DynProvider> {
-    static BSC_PROVIDER: OnceLock<DynProvider> = OnceLock::new();
-    evm_chain(chain_key)?;
+    static PROVIDERS: [OnceLock<DynProvider>; MONEY_CHAINS.len()] = [const { OnceLock::new() }; MONEY_CHAINS.len()];
+    money_chain(chain_key)?;
+    let i = MONEY_CHAINS.iter().position(|c| c.key == chain_key).unwrap_or(0);
     let make = || {
         let url = rpc_url(chain_key).parse().expect("RPC URL");
         ProviderBuilder::new().connect_http(url).erased()
     };
-    Ok(BSC_PROVIDER.get_or_init(make).clone())
+    Ok(PROVIDERS[i].get_or_init(make).clone())
 }
 
 /// The BNB Chain read client.
@@ -115,7 +175,7 @@ sol! {
 }
 
 pub fn rpc_error(e: impl std::fmt::Display) -> Error {
-    Error::internal(format!("BNB Chain RPC: {e}"))
+    Error::internal(format!("Network RPC: {e}"))
 }
 
 pub async fn bnb_balance(address: &str) -> Result<U256> {
