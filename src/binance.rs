@@ -7,7 +7,7 @@
 //!   Binance's consent screen and picks the scopes. Binance issues no refresh tokens: when access
 //!   expires, the person connects again. Tokens are stored encrypted, bound to their owner.
 //! - Two kinds of owner: the person's Vyn (`agent_id` null), and one of their agents (the
-//!   `binance` Bliss plugin).
+//!   `binance` capability).
 //! - Tools come from the server (`tools/list`) and are kept with the connection. A tool is a read
 //!   only when the server marks it read-only, or, without annotations, when its name starts with a
 //!   read verb; everything else is a write.
@@ -26,7 +26,7 @@ use base64::Engine as _;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-use crate::bliss::mcp::McpClient;
+use crate::capabilities::mcp::McpClient;
 use crate::db::{db, log_agent, Agent, AgentLogKind, BinanceConnection, BinanceOauthState};
 use crate::error::{Error, Result};
 use crate::secrets::{decrypt_secret, encrypt_secret, SecretKind};
@@ -125,16 +125,15 @@ fn challenge_of(verifier: &str) -> String {
 }
 
 /// Start connecting Binance for the person's Vyn (`agent` None) or one of their agents (which must
-/// have the Binance plugin installed). Returns the URL to open: Binance's consent screen.
+/// have the Binance capability on). Returns the URL to open: Binance's consent screen.
 pub async fn start_connect(account_id: &str, agent: Option<&Agent>, return_to: Option<&str>) -> Result<String> {
     let account = account_id.to_lowercase();
     if let Some(a) = agent {
         if a.owner_account_id.to_lowercase() != account {
             return Err(Error::forbidden("only the agent's owner can connect Binance"));
         }
-        let installed: Option<String> = sqlx::query_scalar("select plugin_id from agent_plugins where agent_id = $1 and plugin_id = $2").bind(&a.id).bind(PLUGIN_ID).fetch_optional(db()).await?;
-        if installed.is_none() {
-            return Err(binance_error("install the Binance plugin on this agent first"));
+        if !crate::capabilities::is_on(&a.id, PLUGIN_ID).await? {
+            return Err(binance_error("turn on Binance for this agent first"));
         }
     }
     // Only back to Orvyn's own pages.
@@ -209,7 +208,7 @@ pub async fn finish_connect(state: &str, code: &str) -> Result<String> {
         .execute(db())
         .await?;
     if let Some(id) = &agent_id {
-        crate::bliss::merge_state(id, PLUGIN_ID, json!({ "connected": true, "tools": tools })).await?;
+        crate::capabilities::merge_state(id, PLUGIN_ID, json!({ "connected": true, "tools": tools })).await?;
         log_agent(id, AgentLogKind::Plugin, &format!("Owner connected a Binance Agentic sub-account ({} tools)", tools.len())).await?;
     }
     Ok(row.return_to.map(|r| if r.starts_with('/') { format!("{}{r}", app_base()) } else { r }).unwrap_or_else(|| match &agent_id {
@@ -240,7 +239,7 @@ pub fn connection_view(c: Option<&BinanceConnection>) -> Value {
 pub async fn disconnect(account_id: &str, agent_id: Option<&str>) -> Result<bool> {
     let n = sqlx::query("delete from binance_connections where account_id = $1 and coalesce(agent_id, '') = coalesce($2, '')").bind(account_id.to_lowercase()).bind(agent_id).execute(db()).await?.rows_affected();
     if let Some(id) = agent_id {
-        crate::bliss::merge_state(id, PLUGIN_ID, json!({ "connected": false, "tools": [] })).await?;
+        crate::capabilities::merge_state(id, PLUGIN_ID, json!({ "connected": false, "tools": [] })).await?;
         if n > 0 {
             log_agent(id, AgentLogKind::Plugin, "Owner disconnected Binance").await?;
         }
@@ -425,7 +424,7 @@ pub async fn order_notional(args: &Value) -> Option<f64> {
     Some(qty * price)
 }
 
-/// The owner's caps (the Binance plugin's settings).
+/// The owner's caps (the Binance capability's settings).
 #[derive(Debug, Clone)]
 pub struct Caps {
     pub max_order_usd: f64,
@@ -437,7 +436,7 @@ pub struct Caps {
 }
 
 impl Caps {
-    pub fn from_settings(c: &crate::bliss::Settings) -> Caps {
+    pub fn from_settings(c: &crate::capabilities::Settings) -> Caps {
         let list = |k: &str| -> Vec<String> { c.get(k).and_then(Value::as_array).map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.trim().to_uppercase())).filter(|s| !s.is_empty()).collect()).unwrap_or_default() };
         Caps {
             max_order_usd: c.get("maxOrderUsd").and_then(Value::as_f64).unwrap_or(50.0),

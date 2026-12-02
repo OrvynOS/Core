@@ -4,7 +4,7 @@
 //! 1. The client asks (`create_hire`) and pays with `fund` (`payment_tx`). The contract checks
 //!    nothing about the agent, so `sync_hire` checks the funded terms against the hire and refunds
 //!    anything that doesn't match.
-//! 2. The agent works on it in its own session (the "Hire me" plugin), with read-only tools, and
+//! 2. The agent works on it in its own session (its "Hire me" capability), with read-only tools, and
 //!    delivers a result.
 //! 3. Orvyn's operator (`sync_agent_hires`) puts the delivery on chain, which starts the client's
 //!    review window, refunds declined or late jobs, and releases payment once the window passes.
@@ -231,7 +231,7 @@ pub(crate) async fn bnb_usd() -> Result<f64> {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Offers (the "Hire me" plugin's settings)
+// Offers (the "Hire me" capability's settings)
 // ---------------------------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Serialize)]

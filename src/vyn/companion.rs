@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 
-use crate::agent::chat::{stream_chat, ChatEvent};
+use crate::capabilities::{stack, ChatEvent};
 use crate::db::{db, Agent, AgentLog};
 use crate::error::{Error, Result};
 use crate::external_agents::{register_external_agent, revoke_external_agent_keys, RegisterInput};
@@ -115,7 +115,7 @@ async fn ask_agent_inner(account_id: &str, reference: &str, message: &str) -> Re
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let (agent, account, msg) = (Arc::new(agent), account_id.to_string(), message.chars().take(4000).collect::<String>());
     let a2 = agent.clone();
-    let run = tokio::spawn(async move { stream_chat(a2, &account, &msg, tx).await });
+    let run = tokio::spawn(async move { stack()?.chat(a2, &account, &msg, tx).await });
     let mut reply = String::new();
     let mut tools: Vec<String> = vec![];
     let deadline = tokio::time::Instant::now() + ASK_TIMEOUT;

@@ -305,7 +305,7 @@ pub async fn execute_withdrawal(agent: &Agent, requested_by: &str, input: &Withd
     }
     log_agent(&agent.id, AgentLogKind::Withdraw, &format!("Creator withdrew {shown} to {}", input.to)).await?;
     if asset.key == "bsc:native" {
-        crate::bliss::treasury::fit_budgets(&current, &crate::bliss::installed_plugins(&agent.id, true).await?).await?;
+        crate::capabilities::treasury::fit_budgets(&current, &crate::capabilities::agent_capabilities(&agent.id, true).await?).await?;
     }
     Ok(row)
 }

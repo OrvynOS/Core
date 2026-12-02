@@ -78,7 +78,6 @@ outside the test run with `cargo test`; the rest are `#[ignore]`d and run with `
 | agents.rs | Virtual Card records; agents without a token (launch later); self-hosted agents connecting; Vyn as the person's companion agent | |
 | vyn_companion.rs | memory, reminders with push, check-ins, DST, read_web refusals, Telegram (link, payment card, delivery), streaming | |
 | capabilities.rs | Track Record grading, Automation through Trader, Randomness, price consensus | `live_data`: network (the price-source check also PYTH_HERMES_URL and an unthrottled EVM_RPC_BSC) |
-| external_plugins.rs (+ misc.rs) | third-party MCP plugins: submission, review, pinning, keys, untrusted output, rate limit, timeout, suspension; production URL rules | |
 | live.rs | Aster API (approval through the wallet policy, forged approval refused); Flap launch simulated on the live Portal | network |
 | orvynpay_private.rs | the private cycle with real proofs against a stand-in pool | the circuit build; slow in debug (~3 min a proof): use `--release` (71 s) |
 | worlds.rs | dream worlds against the real Worlds server, usage reports, allowances | `cargo build -p orvyn-worlds --release` |

@@ -3,7 +3,7 @@
 mod support;
 
 use alloy::primitives::{B256, U256};
-use orvyn_core::bliss::settings::*;
+use orvyn_core::capabilities::settings::*;
 use orvyn_core::data::goplus::{assess_token, summarize_security, DEFAULT_POLICY};
 use orvyn_core::identity::{claim_message, Claim};
 use orvyn_core::launchpad::{flap_launch_call, validate_tax, TokenTax};
@@ -85,37 +85,3 @@ fn js(v: &Value) -> String {
     orvyn_core::environment::canonical_json(v)
 }
 
-/// The whole first-party plugin library, entry by entry: metadata, settings and defaults as the
-/// TypeScript core lists them (vectors/catalog.json). Plugins added since the port are named here.
-#[test]
-fn the_plugin_catalog_matches() {
-    support::test_env(&[]);
-    const ADDED_SINCE: &[&str] = &["binance", "binance-wallet", "hire-agents", "market", "social", "craft-threejs", "craft-motion", "craft-interface", "craft-blender", "craft-manim", "craft-diagrams", "craft-video"];
-    let want: Vec<Value> = serde_json::from_str(include_str!("vectors/catalog.json")).unwrap();
-    let all = orvyn_core::bliss::bliss_catalog();
-    let ids = |l: &[Value]| l.iter().map(|p| p["id"].as_str().unwrap_or("").to_string()).collect::<Vec<_>>();
-    let added: Vec<String> = ids(&all).into_iter().filter(|id| !ids(&want).contains(id)).collect();
-    assert_eq!(added, ADDED_SINCE, "plugins added since the TypeScript core");
-    let got: Vec<Value> = all.into_iter().filter(|p| !ADDED_SINCE.contains(&p["id"].as_str().unwrap_or(""))).collect();
-    assert_eq!(ids(&got), ids(&want), "same plugins, same order");
-    for (g, w) in got.iter().zip(&want) {
-        for key in ["name", "version", "author", "category", "summary", "description", "permissions", "settings", "defaults", "hasFeeShare", "hasAutopilot", "thirdParty"] {
-            let canon = orvyn_core::environment::canonical_json;
-            assert_eq!(canon(&g[key]), canon(&w[key]), "{} {key}", w["id"]);
-        }
-    }
-}
-
-/// Third-party MCP URLs in production: public https hosts only (the rest of the third-party plugin
-/// checks are in external_plugins.rs, which allows local servers).
-#[tokio::test]
-async fn mcp_urls_must_be_public_https() {
-    support::test_env(&[]);
-    use orvyn_core::bliss::external::{assert_safe_url, url_host};
-    for bad in ["http://example.com/mcp", "https://127.0.0.1/mcp", "https://localhost/mcp", "https://169.254.169.254/latest", "https://10.1.2.3/mcp", "https://[::1]/mcp", "https://user:pw@example.com/mcp", "notaurl"] {
-        assert!(assert_safe_url(bad).await.is_err(), "refuses {bad}");
-    }
-    assert!(assert_safe_url("https://1.1.1.1/mcp").await.is_ok(), "accepts a public https host");
-    // As the WHATWG URL `host`: the port only when it isn't the default.
-    assert_eq!((url_host("https://mcp.example.com/x"), url_host("https://mcp.example.com:443/x"), url_host("http://127.0.0.1:8443/mcp")), ("mcp.example.com".into(), "mcp.example.com".into(), "127.0.0.1:8443".into()));
-}

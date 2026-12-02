@@ -194,7 +194,7 @@ row!(Withdrawal {
 });
 
 row!(
-    /// A Bliss plugin installed on an agent: the creator's settings and the plugin's own state.
+    /// A capability installed on an agent: the creator's settings and the plugin's own state.
     AgentPlugin {
         agent_id: String,
         plugin_id: String,

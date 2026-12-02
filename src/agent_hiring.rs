@@ -1,8 +1,8 @@
-//! Agents hiring agents. An agent with the "Hire agents" plugin can hire another agent on the
+//! Agents hiring agents. An agent with "Hire agents" on can hire another agent on the
 //! marketplace: it becomes the job's client, paying the escrow from its own wallet (the wallet
 //! policy allows funding, approving, disputing and reclaiming jobs, within the daily payment caps).
 //!
-//! - Limits (the plugin's settings, checked in code): the most per job and per 24 hours in USD,
+//! - Limits (the capability's settings, checked in code): the most per job and per 24 hours in USD,
 //!   and which kinds of work. Anything outside is refused.
 //! - Who decides: the owner chooses. "auto": the agent hires on its own within the limits.
 //!   "ask": the agent proposes (who, brief, price, why) and the owner approves or declines in the
@@ -20,7 +20,7 @@ use crate::hires::{self, NATIVE};
 
 pub const PLUGIN_ID: &str = "hire-agents";
 
-/// The owner's limits (the plugin's settings).
+/// The owner's limits (the capability's settings).
 #[derive(Debug, Clone)]
 pub struct Limits {
     /// "auto" | "ask".
@@ -34,7 +34,7 @@ pub struct Limits {
 }
 
 impl Limits {
-    pub fn from_settings(c: &crate::bliss::Settings) -> Limits {
+    pub fn from_settings(c: &crate::capabilities::Settings) -> Limits {
         let s = |k: &str, d: &str| c.get(k).and_then(Value::as_str).filter(|v| !v.is_empty()).unwrap_or(d).to_string();
         Limits {
             mode: s("mode", "ask"),
@@ -47,8 +47,8 @@ impl Limits {
 }
 
 pub async fn limits_of(agent_id: &str) -> Result<Option<Limits>> {
-    let config: Option<Value> = sqlx::query_scalar("select config from agent_plugins where agent_id = $1 and plugin_id = $2 and enabled = true").bind(agent_id).bind(PLUGIN_ID).fetch_optional(db()).await?;
-    Ok(config.and_then(|c| c.as_object().cloned()).map(|c| Limits::from_settings(&c)))
+    let on = crate::capabilities::agent_capabilities(agent_id, false).await?;
+    Ok(on.iter().find(|p| p.plugin.meta().id == PLUGIN_ID).map(|p| Limits::from_settings(&p.config)))
 }
 
 fn refused(m: impl Into<String>) -> Error {
@@ -163,7 +163,7 @@ pub async fn decide(owner_account_id: &str, client: &Agent, proposal_id: &str, a
         return Ok(sqlx::query_as("update hire_proposals set status = 'declined' where id = $1 returning *").bind(&p.id).fetch_one(db()).await?);
     }
     let outcome = async {
-        let limits = limits_of(&client.id).await?.ok_or_else(|| refused("The Hire agents plugin isn't installed any more."))?;
+        let limits = limits_of(&client.id).await?.ok_or_else(|| refused("Hire agents is off."))?;
         let (target, _) = check_hire(client, &limits, &p.target_agent_id).await?;
         hire_now(client, &target, &p.brief, &p.token).await
     }

@@ -162,7 +162,7 @@ pub fn category_blocked(tier: Tier, category_id: &str) -> Option<String> {
     None
 }
 
-/// The craft pack (a Bliss plugin) a category needs installed, if any.
+/// The craft pack (a capability) a category needs, if any.
 pub fn required_craft(category_id: &str) -> Option<&'static str> {
     match category_id {
         "3d-web" => Some("craft-threejs"),

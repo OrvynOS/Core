@@ -4,7 +4,7 @@
 //! - Orchestrator tasks run for every agent: launch, launch sync, billing, Agent ID checks,
 //!   self-hosted tiers, marketplace jobs.
 //! - Agent tasks run on the agent's own service (render hosting) or in the shared runtime: tax
-//!   income, autopilot and every installed plugin's jobs. They skip while suspended.
+//!   income, Copilot and its capabilities' jobs. They skip while suspended.
 //! - Timers (orchestrator only): Binance Pay reconciliation, Orvyn RNG and price feeds, Vyn's due
 //!   reminders.
 
@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::bliss::{context_for, installed_plugins, plugin_tasks};
+use crate::capabilities::{agent_capabilities, context_for, plugin_tasks, stack, Start};
 use crate::db::{db, log_agent, Agent, AgentLogKind};
 use crate::env::{env, HostingMode};
 use crate::error::Result;
@@ -44,7 +44,7 @@ fn schedule(task: &str, a: &Agent) -> Option<(f64, bool)> {
         "self-hosted-tier" => (minutes(10.0), a.hosting_status == "external" && a.registered && crate::billing::billing_enabled()),
         // Marketplace jobs: mirror the escrow and make the operator's calls.
         "hires" => (minutes(1.0), live && a.hosting_status != "external" && crate::hires::marketplace_enabled()),
-        // Split new tax income into plugin budgets.
+        // Split new tax income into its capabilities' budgets.
         "income" => (minutes(std::env::var("FEE_INTERVAL_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(10.0)), live && agent_is_serving(a)),
         // 1 minute to 3 hours (older agents may have a longer interval stored: clamped).
         "autopilot" => (minutes(a.autopilot_interval_min.clamp(1, 180) as f64), live && a.autopilot_enabled && agent_is_serving(a)),
@@ -67,7 +67,7 @@ async fn run_core(task: &str, agent: Agent) -> Result<()> {
         "self-hosted-tier" => crate::billing::sync_self_hosted_tier(agent).await.map(drop),
         "hires" => crate::hires::sync_agent_hires(&agent.id).await,
         "income" => crate::lifecycle::process_income(&agent).await,
-        "autopilot" => crate::agent::autopilot::run_autopilot_session(Arc::new(agent)).await.map(drop),
+        "autopilot" => stack()?.copilot(Arc::new(agent)).await,
         _ => Ok(()),
     }
 }
@@ -85,7 +85,7 @@ pub async fn run_job(agent_id: &str, task: &str) -> Result<()> {
                 run_core(task, agent).await?;
             }
         } else if let Some((_, plugin, job)) = plugin_tasks().into_iter().find(|(t, _, _)| t == task) {
-            let installed = Arc::new(installed_plugins(&agent.id, false).await?);
+            let installed = Arc::new(agent_capabilities(&agent.id, false).await?);
             if let Some(entry) = installed.iter().find(|p| p.plugin.meta().id == plugin.meta().id) {
                 let serving = agent.status == "live" && agent_is_serving(&agent);
                 let ctx = context_for(&Arc::new(agent), entry, &installed);
@@ -167,6 +167,10 @@ pub fn start_worker(options: WorkerOptions) -> Worker {
     let lease = 15.0 * 60.0;
     // With render hosting the orchestrator leaves agent tasks to each agent's own service.
     let run_agent_tasks = options.role != Role::Orchestrator || env().hosting_mode == HostingMode::Shared;
+    if run_agent_tasks {
+        // Better not to start than to run agents that can't do anything.
+        stack().expect("an agent stack");
+    }
     let run_orchestration = options.role != Role::Agent;
     let mut tasks: Vec<String> = vec![];
     if run_orchestration {
@@ -182,10 +186,11 @@ pub fn start_worker(options: WorkerOptions) -> Worker {
 
     handles.push(every(Duration::from_secs(30), "ensureJobs", stopping.clone(), || {
         Box::pin(async {
-            let core: Vec<&str> = ORCHESTRATOR_TASKS.iter().chain(AGENT_TASKS).copied().collect();
-            let plugin: Vec<(String, String)> = plugin_tasks().into_iter().map(|(t, p, _)| (p.meta().id.clone(), t)).collect();
-            let refs: Vec<(&str, &str)> = plugin.iter().map(|(p, t)| (p.as_str(), t.as_str())).collect();
-            ensure_jobs(&core, &refs).await
+            // Capabilities that start on have no saved choice until the owner makes one.
+            let (always, chosen): (Vec<_>, Vec<_>) = plugin_tasks().into_iter().partition(|(_, p, _)| p.start() == Start::On);
+            let core: Vec<&str> = ORCHESTRATOR_TASKS.iter().chain(AGENT_TASKS).copied().chain(always.iter().map(|(t, _, _)| t.as_str())).collect();
+            let chosen: Vec<(&str, &str)> = chosen.iter().map(|(t, p, _)| (p.meta().id.as_str(), t.as_str())).collect();
+            ensure_jobs(&core, &chosen).await
         })
     }));
     {

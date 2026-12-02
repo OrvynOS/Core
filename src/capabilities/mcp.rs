@@ -1,6 +1,6 @@
 //! A minimal MCP client over Streamable HTTP (JSON-RPC 2.0): initialize, tools/list, tools/call.
-//! Answers come back as JSON or as an SSE stream; both are read. Used for third-party plugins
-//! (behind the safety checks in external.rs) and Orvyn's trading MCP servers.
+//! Answers come back as JSON or as an SSE stream; both are read. Used for Binance
+//! and Orvyn's trading MCP servers.
 
 use serde_json::{json, Value};
 
@@ -19,8 +19,8 @@ pub struct McpClient {
 
 impl McpClient {
     pub fn new(url: &str, headers: Vec<(String, String)>, timeout: std::time::Duration) -> Self {
-        // Redirects are refused: a reviewed host can't bounce calls elsewhere.
-        let client = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).user_agent("Orvyn-Bliss/1.0").build().expect("client");
+        // Redirects are refused: a server can't bounce calls elsewhere.
+        let client = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).user_agent("Orvyn/1.0").build().expect("client");
         Self { url: url.into(), headers, session: None, next_id: 1, timeout, client }
     }
 
@@ -67,7 +67,7 @@ impl McpClient {
     }
 
     pub async fn connect(&mut self) -> Result<()> {
-        self.request("initialize", json!({ "protocolVersion": PROTOCOL_VERSION, "capabilities": {}, "clientInfo": { "name": "orvyn-bliss", "version": "1.0.0" } })).await?;
+        self.request("initialize", json!({ "protocolVersion": PROTOCOL_VERSION, "capabilities": {}, "clientInfo": { "name": "orvyn", "version": "1.0.0" } })).await?;
         self.post(json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }), false).await?;
         Ok(())
     }

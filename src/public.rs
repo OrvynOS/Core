@@ -78,7 +78,7 @@ pub fn iso(t: chrono::DateTime<chrono::Utc>) -> String {
 }
 
 pub async fn public_profile(agent: &Agent) -> Result<Value> {
-    let plugins = crate::bliss::installed_plugins(&agent.id, false).await?;
+    let plugins = crate::capabilities::agent_capabilities(&agent.id, false).await?;
     let token = crate::launchpad::token_stats(agent).await.ok().flatten().unwrap_or(Value::Null);
     let t = |k: &str| token.get(k).cloned().unwrap_or(Value::Null);
     Ok(json!({

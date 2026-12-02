@@ -11,7 +11,7 @@ use alloy::sol;
 use serde::Serialize;
 use serde_json::{json, Value};
 
-use crate::bliss::round;
+use crate::capabilities::round;
 use crate::error::{Error, Result};
 use crate::evm::{self, rpc_error};
 

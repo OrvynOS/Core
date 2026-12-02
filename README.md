@@ -26,12 +26,12 @@
 </p>
 
 Orvyn's backend core in Rust (the `orvyn-core` crate): settings, the database and its migrations,
-secrets, auth, wallets and the wallet policy, agents and Bliss plugins, the agent runtime, Vyn,
+secrets, auth, wallets and the wallet policy, agents and their saved choices, Vyn,
 games, Studio jobs, payments (OrvynPay, x402), RNG and price feeds, OAuth, and the job worker. Used
-by [orvyn-api](https://github.com/OrvynOS/Api) and [orvyn-agent](https://github.com/OrvynOS/Agent), as a git dependency by tag:
+by [orvyn-stack](https://github.com/OrvynOS/Stack), [orvyn-api](https://github.com/OrvynOS/Api) and [orvyn-agent](https://github.com/OrvynOS/Agent), as a git dependency by tag:
 
 ```toml
-orvyn-core = { git = "https://github.com/OrvynOS/Core", tag = "v0.16.0" }
+orvyn-core = { git = "https://github.com/OrvynOS/Core", tag = "v0.17.0" }
 ```
 
 Migrations are in `migrations/`, with drizzle's journal and bookkeeping (as the TypeScript core

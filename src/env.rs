@@ -74,7 +74,6 @@ pub struct Env {
 
     // Third-party plugins
     pub orvyn_admin_accounts: String,
-    pub bliss_allow_private_urls: bool,
 
     // Orvyn inference (chat and /v1/chat/completions, paid from credits)
     /// The upstream multi-model key. Server-side only: never sent to the app or named in it.
@@ -282,7 +281,6 @@ impl Env {
             orvyn_pay_contract: r.address("ORVYN_PAY_CONTRACT"),
             orvyn_shielded_pool: r.address("ORVYN_SHIELDED_POOL"),
             orvyn_admin_accounts: r.or("ORVYN_ADMIN_ACCOUNTS", ""),
-            bliss_allow_private_urls: r.flag("BLISS_ALLOW_PRIVATE_URLS"),
             openrouter_api_key: r.opt("OPENROUTER_API_KEY"),
             orvyn_credits_address: r.address("ORVYN_CREDITS_ADDRESS"),
             inference_markup: r.number("ORVYN_INFERENCE_MARKUP", 1.2, 1.0, 5.0),

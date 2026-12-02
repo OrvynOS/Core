@@ -5,8 +5,8 @@
 use crate::db::db;
 use crate::error::Result;
 
-/// Create missing job rows: core tasks for every agent, plugin tasks only for agents with that
-/// plugin installed.
+/// Create missing job rows: core tasks for every agent, and capabilities' tasks (capability, task)
+/// for agents with a saved choice for that capability.
 pub async fn ensure_jobs(core_tasks: &[&str], plugin_tasks: &[(&str, &str)]) -> Result<()> {
     if !core_tasks.is_empty() {
         sqlx::query("insert into jobs (agent_id, task) select a.id, t.task from agents a cross join unnest($1::text[]) as t(task) on conflict do nothing")

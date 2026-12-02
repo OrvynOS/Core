@@ -3,7 +3,6 @@
 //! TypeScript backend wrote reads as it is (tests/vectors hold that core's outputs).
 
 pub mod accounts;
-pub mod agent;
 pub mod agent_id_signin;
 pub mod agentid;
 pub mod api_clients;
@@ -18,7 +17,7 @@ pub mod cards;
 pub mod credits;
 pub mod data;
 pub mod binancepay;
-pub mod bliss;
+pub mod capabilities;
 pub mod db;
 pub mod earn;
 pub mod ens;

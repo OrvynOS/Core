@@ -6,7 +6,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::ai::providers::{key_error, verify_provider_key};
-use crate::bliss::{installed_plugins, resolve_plugins, treasury::allocate_fee_income};
+use crate::capabilities::{agent_capabilities, save_starting, starting_capabilities, treasury::allocate_fee_income, Choice};
 use crate::db::{db, log_agent, Agent, AgentLogKind};
 use crate::env::env;
 use crate::error::{Error, Result};
@@ -41,19 +41,16 @@ pub struct CreateAgentInput {
     pub billing_mode: Option<String>,
     pub handle: Option<String>,
     pub rate_limit_per_minute: Option<i32>,
+    /// Changes to the capabilities every new agent starts with.
     #[serde(default)]
-    pub plugins: Vec<PluginChoice>,
+    pub capabilities: Vec<Choice>,
+    /// From apps made before every agent had every capability: the ones the owner picked. Of the
+    /// capabilities that can act, only these are on.
+    pub plugins: Option<Vec<Choice>>,
     pub chat_messages_per_hour: Option<i32>,
     pub tax: Option<TokenTax>,
     pub launchpad: Option<String>,
     pub ai: Option<AiChoice>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct PluginChoice {
-    pub id: String,
-    #[serde(default)]
-    pub config: Value,
 }
 
 /// Check that the key works and can use the chosen model.
@@ -86,8 +83,7 @@ pub async fn pick_handle(requested: Option<&str>, symbol: &str, wallets: &[Strin
 }
 
 pub async fn create_agent(input: CreateAgentInput) -> Result<Agent> {
-    let requested: Vec<(String, Value)> = input.plugins.iter().map(|p| (p.id.clone(), p.config.clone())).collect();
-    let plugins = resolve_plugins(&requested)?;
+    let chosen = starting_capabilities(&input.capabilities, input.plugins.as_deref())?;
     let tax = validate_tax(input.tax.as_ref())?;
     let owner = input.owner_account_id.to_lowercase();
     let handle = pick_handle(input.handle.as_deref(), &input.symbol, std::slice::from_ref(&owner)).await?;
@@ -136,11 +132,8 @@ pub async fn create_agent(input: CreateAgentInput) -> Result<Agent> {
     .bind(serde_json::to_value(&wallets.evm_wallet)?)
     .fetch_one(db())
     .await?;
-    for p in &plugins {
-        sqlx::query("insert into agent_plugins (agent_id, plugin_id, config) values ($1, $2, $3)").bind(&id).bind(&p.plugin.meta().id).bind(Value::Object(p.config.clone())).execute(db()).await?;
-    }
-    let names: Vec<String> = plugins.iter().map(|p| p.plugin.meta().name.clone()).collect();
-    log_agent(&id, AgentLogKind::Launch, &format!("Agent created with wallet {} on BNB Chain. Plugins: {}.", wallets.evm_address, if names.is_empty() { "none".into() } else { names.join(", ") })).await?;
+    save_starting(&id, &chosen).await?;
+    log_agent(&id, AgentLogKind::Launch, &format!("Agent created with wallet {} on BNB Chain.", wallets.evm_address)).await?;
     Ok(agent)
 }
 
@@ -300,7 +293,7 @@ pub async fn allocate_earnings(agent: &Agent) -> Result<()> {
         return Ok(());
     }
     sqlx::query("insert into fee_claims (agent_id, kind, amount, tx) values ($1, 'tax', $2, null)").bind(&agent.id).bind(income.to_string()).execute(db()).await?;
-    allocate_fee_income(&agent.id, &installed_plugins(&agent.id, false).await?, income).await?;
+    allocate_fee_income(&agent.id, &agent_capabilities(&agent.id, false).await?, income).await?;
     log_agent(&agent.id, AgentLogKind::Fees, &format!("Received {} BNB from ${}'s trade tax", crate::auth::js_number(evm::to_bnb(income)), agent.symbol)).await
 }
 

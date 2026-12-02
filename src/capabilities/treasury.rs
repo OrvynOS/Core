@@ -1,4 +1,4 @@
-//! Splits the agent's BNB between plugins. When income arrives, each plugin with a fee share gets
+//! Splits the agent's BNB between its capabilities. When income arrives, each one with a fee share gets
 //! that percentage added to its budget (`state.pendingWei`); spending plugins draw from their own
 //! budget, and whatever isn't earmarked stays free. Budgets change with atomic SQL so concurrent
 //! jobs can't double-spend.

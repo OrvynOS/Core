@@ -230,14 +230,14 @@ fn write_private(path: &std::path::Path, contents: &str) -> Result<()> {
 /// The agent signed out (expired, revoked in the App, or the owner disconnected).
 async fn mark_signed_out(agent_id: &str, why: &str) -> Result<()> {
     sqlx::query("update binance_wallet_sessions set status = 'disconnected', error = $2, qr_code_id = null, pairing_code = null, signin_url = null, signin_expires_at = null, updated_at = now() where agent_id = $1").bind(agent_id).bind(why).execute(db()).await?;
-    crate::bliss::merge_state(agent_id, PLUGIN_ID, json!({ "connected": false })).await
+    crate::capabilities::merge_state(agent_id, PLUGIN_ID, json!({ "connected": false })).await
 }
 
 /// Run a command for an agent's tool: signed-out answers mark the wallet disconnected.
 pub async fn call(agent_id: &str, args: &[&str]) -> std::result::Result<Value, String> {
     let connected: Option<String> = sqlx::query_scalar("select status from binance_wallet_sessions where agent_id = $1").bind(agent_id).fetch_optional(db()).await.map_err(|e| e.to_string())?;
     if connected.as_deref() != Some("connected") {
-        return Err("the Binance Agentic Wallet isn't connected; the owner signs it in from the plugin's settings".into());
+        return Err("the Binance Agentic Wallet isn't connected; the owner signs it in from the agent's Capabilities".into());
     }
     let answer = run(agent_id, args, CALL_TIMEOUT).await.map_err(|e| e.message)?;
     if answer.signed_out() {
@@ -262,9 +262,8 @@ async fn check_owner(account_id: &str, agent: &Agent) -> Result<()> {
     if agent.owner_account_id.to_lowercase() != account_id.to_lowercase() {
         return Err(Error::forbidden("only the agent's owner can connect its Binance Agentic Wallet"));
     }
-    let installed: Option<String> = sqlx::query_scalar("select plugin_id from agent_plugins where agent_id = $1 and plugin_id = $2").bind(&agent.id).bind(PLUGIN_ID).fetch_optional(db()).await?;
-    if installed.is_none() {
-        return Err(Error::invalid("install the Binance Agentic Wallet plugin on this agent first"));
+    if !crate::capabilities::is_on(&agent.id, PLUGIN_ID).await? {
+        return Err(Error::invalid("turn on the Binance Agentic Wallet for this agent first"));
     }
     Ok(())
 }
@@ -358,7 +357,7 @@ pub async fn refresh(agent_id: &str) -> Result<()> {
         .bind(&settings)
         .execute(db())
         .await?;
-    crate::bliss::merge_state(agent_id, PLUGIN_ID, json!({ "connected": state == "connected", "addresses": addresses })).await
+    crate::capabilities::merge_state(agent_id, PLUGIN_ID, json!({ "connected": state == "connected", "addresses": addresses })).await
 }
 
 /// `wallet address` as a list of {chain, address}, whatever shape it comes in.
@@ -416,7 +415,7 @@ pub async fn disconnect(account_id: &str, agent: &Agent) -> Result<bool> {
         let _ = run(&agent.id, &["auth", "signout"], CALL_TIMEOUT).await;
     }
     sqlx::query("delete from binance_wallet_sessions where agent_id = $1").bind(&agent.id).execute(db()).await?;
-    crate::bliss::merge_state(&agent.id, PLUGIN_ID, json!({ "connected": false, "addresses": [] })).await?;
+    crate::capabilities::merge_state(&agent.id, PLUGIN_ID, json!({ "connected": false, "addresses": [] })).await?;
     log_agent(&agent.id, AgentLogKind::Plugin, "Owner disconnected the Binance Agentic Wallet").await?;
     Ok(true)
 }
@@ -469,7 +468,7 @@ async fn usd_price(symbol: &str) -> Option<f64> {
     crate::binance::market_price(&format!("{s}USDT")).await
 }
 
-/// The owner's Orvyn limits (the plugin's settings).
+/// The owner's Orvyn limits (the capability's settings).
 #[derive(Debug, Clone)]
 pub struct Limits {
     pub max_order_usd: f64,
@@ -480,7 +479,7 @@ pub struct Limits {
 }
 
 impl Limits {
-    pub fn from_settings(c: &crate::bliss::Settings) -> Limits {
+    pub fn from_settings(c: &crate::capabilities::Settings) -> Limits {
         Limits {
             max_order_usd: c.get("maxOrderUsd").and_then(Value::as_f64).unwrap_or(50.0),
             max_daily_usd: c.get("maxDailyUsd").and_then(Value::as_f64).unwrap_or(200.0),
