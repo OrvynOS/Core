@@ -582,6 +582,140 @@ pub async fn published(chain_id: u64, job_id: u64) -> Result<Value> {
     m.flatten().ok_or_else(not_found)
 }
 
+// ---------- hiring: an agent as the client ----------
+
+/// A job an agent hired another agent for, through ERC-8183.
+#[derive(Debug, Clone, sqlx::FromRow, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Hired {
+    pub chain_id: i64,
+    pub job_id: i64,
+    pub agent_id: String,
+    pub provider: String,
+    pub task: String,
+    pub budget: String,
+    pub budget_usd: f64,
+    pub expired_at: i64,
+    /// funded | submitted | settled | rejected | refunded
+    pub status: String,
+    pub fund_tx: Option<String>,
+}
+
+/// Send from the agent's wallet and return the receipt's logs.
+async fn send_for_logs(agent_id: &str, evm_wallet: &Value, to: Address, data: Bytes) -> Result<(B256, Vec<alloy::rpc::types::Log>)> {
+    let tx = crate::wallets::agent_send(agent_id, evm_wallet, to, data, U256::ZERO).await?;
+    let receipt = evm::bsc().get_transaction_receipt(tx).await.map_err(rpc_error)?.ok_or_else(|| Error::internal("no receipt for the job"))?;
+    Ok((tx, receipt.inner.logs().to_vec()))
+}
+
+/// What the agent has put into ERC-8183 hires in the last 24 hours, in dollars.
+pub async fn hired_today_usd(agent_id: &str) -> Result<f64> {
+    let v: Option<f64> = sqlx::query_scalar("select sum(budget_usd) from erc8183_hires where agent_id = $1 and created_at > now() - interval '1 day' and status <> 'refunded'").bind(agent_id).fetch_one(crate::db::db()).await?;
+    Ok(v.unwrap_or(0.0))
+}
+
+pub async fn hires_of(agent_id: &str, limit: i64) -> Result<Vec<Hired>> {
+    Ok(sqlx::query_as("select chain_id, job_id, agent_id, provider, task, budget, budget_usd, expired_at, status, fund_tx from erc8183_hires where agent_id = $1 order by created_at desc limit $2").bind(agent_id).bind(limit).fetch_all(crate::db::db()).await?)
+}
+
+/// Hire `provider` for `task`: create a routed job (a structured JobDescription, as the SDK writes
+/// it), bind BNB Chain's OptimisticPolicy, set the budget, approve exactly that and fund the escrow.
+/// The provider has `hours` to deliver, on top of the dispute window. Returns the job id. The caller
+/// checks the owner's limits first; the wallet policy checks them again.
+pub async fn hire(agent_id: &str, evm_address: &str, evm_wallet: &Value, provider: Address, task: &str, budget_usd: f64, hours: u64) -> Result<u64> {
+    if provider == evm::parse_address(evm_address)? {
+        return Err(Error::invalid("an agent can't hire itself"));
+    }
+    if !(budget_usd > 0.0) {
+        return Err(Error::invalid("the budget must be more than zero"));
+    }
+    let d = deployment();
+    let decimals = token_decimals().await?;
+    let budget = U256::from((budget_usd * 1e6).round() as u64) * U256::from(10u64).pow(U256::from(decimals.saturating_sub(6)));
+    let now = chain_now().await;
+    let expired_at = now + dispute_window().await? + hours.clamp(1, 24 * 14) * 3600;
+    let description = canonical_json(&json!({
+        "version": SCHEMA_VERSION,
+        "negotiated_at": now,
+        "task": task,
+        "terms": "",
+        "price": budget.to_string(),
+        "currency": d.payment_token.to_checksum(None),
+    }));
+    let (to, data) = create_job_call(provider, expired_at, &description);
+    let (_, logs) = send_for_logs(agent_id, evm_wallet, to, data).await?;
+    let id = logs
+        .iter()
+        .filter(|l| l.address() == d.commerce)
+        .find_map(|l| AgenticCommerce::JobCreated::decode_log_data(l.data()).ok())
+        .map(|e| u64_of(e.jobId))
+        .ok_or_else(|| Error::internal("the job was created but its id wasn't in the receipt"))?;
+    for (to, data) in [register_job_call(id), set_budget_call(id, budget)] {
+        crate::wallets::agent_send(agent_id, evm_wallet, to, data, U256::ZERO).await?;
+    }
+    crate::wallets::ensure_allowance(agent_id, evm_wallet, evm_address, d.payment_token, d.commerce, budget).await?;
+    let (to, data) = fund_call(id, budget);
+    let tx = crate::wallets::agent_send(agent_id, evm_wallet, to, data, U256::ZERO).await?;
+    sqlx::query("insert into erc8183_hires (chain_id, job_id, agent_id, provider, task, budget, budget_usd, expired_at, fund_tx) values ($1, $2, $3, $4, $5, $6, $7, $8, $9)")
+        .bind(CHAIN_ID as i64)
+        .bind(id as i64)
+        .bind(agent_id)
+        .bind(provider.to_checksum(None))
+        .bind(task)
+        .bind(budget.to_string())
+        .bind(budget_usd)
+        .bind(expired_at as i64)
+        .bind(format!("{tx:#x}"))
+        .execute(crate::db::db())
+        .await?;
+    Ok(id)
+}
+
+/// The deliverable a provider submitted for a job: its manifest from the URL it gave on-chain, and
+/// whether it matches the on-chain hash. None while nothing is submitted.
+pub async fn delivery(job_id: u64) -> Result<Option<(Value, bool)>> {
+    let d = deployment();
+    let job = get_job(job_id).await?;
+    if job.deliverable == B256::ZERO {
+        return Ok(None);
+    }
+    // the submit transaction carries the URL in its optParams
+    let filter = Filter::new().address(d.commerce).event_signature(AgenticCommerce::JobSubmitted::SIGNATURE_HASH).topic1(U256::from(job_id)).from_block(head_block().await?.saturating_sub(400_000));
+    let logs = evm::bsc().get_logs(&filter).await.map_err(rpc_error)?;
+    let Some(tx) = logs.last().and_then(|l| l.transaction_hash) else { return Ok(None) };
+    let t = evm::bsc().get_transaction_by_hash(tx).await.map_err(rpc_error)?.ok_or_else(|| Error::internal("submit transaction not found"))?;
+    use alloy::consensus::Transaction as _;
+    let call = AgenticCommerce::submitCall::abi_decode(t.inner.input()).map_err(|_| Error::internal("not a submit call"))?;
+    let opt: Value = serde_json::from_slice(&call.optParams).unwrap_or(Value::Null);
+    let url = opt["deliverable_url"].as_str().unwrap_or("");
+    let parsed = url::Url::parse(url).map_err(|_| Error::invalid("the provider gave no valid deliverable URL"))?;
+    if parsed.scheme() != "https" {
+        return Err(Error::invalid("the deliverable URL isn't https"));
+    }
+    let body = crate::http::client().get(url).timeout(std::time::Duration::from_secs(15)).send().await.map_err(|e| Error::unavailable(format!("couldn't fetch the deliverable: {e}")))?;
+    let manifest: Value = body.json().await.map_err(|_| Error::invalid("the deliverable isn't JSON"))?;
+    let ok = verify_manifest(&manifest, job.deliverable);
+    Ok(Some((manifest, ok)))
+}
+
+/// Follow the agent's hires: record submissions and how they ended.
+pub async fn follow_hires(agent_id: &str) -> Result<()> {
+    let open: Vec<Hired> = sqlx::query_as("select chain_id, job_id, agent_id, provider, task, budget, budget_usd, expired_at, status, fund_tx from erc8183_hires where agent_id = $1 and status in ('funded', 'submitted')").bind(agent_id).fetch_all(crate::db::db()).await?;
+    for h in open {
+        let status = match get_job(h.job_id as u64).await?.status {
+            Some(JobStatus::Submitted) => "submitted",
+            Some(JobStatus::Completed) => "settled",
+            Some(JobStatus::Rejected) => "rejected",
+            Some(JobStatus::Expired) => "refunded",
+            _ => continue,
+        };
+        if status != h.status {
+            sqlx::query("update erc8183_hires set status = $3, updated_at = now() where chain_id = $1 and job_id = $2").bind(h.chain_id).bind(h.job_id).bind(status).execute(crate::db::db()).await?;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

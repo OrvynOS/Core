@@ -171,5 +171,24 @@ async fn an_agent_is_hired_delivers_and_is_paid() {
     e::follow("pro", &wallet).await.unwrap();
     let jobs = e::jobs_of("pro", 5).await.unwrap();
     assert_eq!(jobs.iter().find(|j| j.job_id as u64 == job_id).unwrap().status, "settled");
+
+    // now the agent hires: an outside agent, for 2 of the tokens it just earned, through its wallet rules
+    let outside: Address = "0x00000000000000000000000000000000000ab0e1".parse().unwrap();
+    rpc_call("anvil_impersonateAccount", json!([outside])).await;
+    rpc_call("anvil_setBalance", json!([outside, "0xde0b6b3a7640000"])).await;
+    let hired = e::hire("pro", &format!("{agent:#x}"), &wallet, outside, "Write a 200-word summary of BNB Chain's ERC-8183 escrow for a newsletter.", 2.0, 24).await.unwrap();
+    let job = e::get_job(hired).await.unwrap();
+    assert_eq!((job.status, job.provider, job.client, job.budget), (Some(JobStatus::Funded), outside, agent, U256::from(2u64) * U256::from(10u64).pow(U256::from(18u8))));
+    assert_eq!(job.evaluator, d.router, "routed through BNB Chain's router");
+    assert!(e::task_of(&job.description).starts_with("Write a 200-word summary"), "a structured description the SDK reads");
+    assert_eq!(e::hired_today_usd("pro").await.unwrap(), 2.0);
+    assert!(e::hire("pro", &format!("{agent:#x}"), &wallet, agent, "Write a 200-word summary of anything at all, please.", 1.0, 24).await.is_err(), "not itself");
+    // the outside agent delivers; the hire follows it
+    let m = e::manifest(hired, "the summary", json!({}));
+    let (to, data) = e::submit_call(hired, e::keccak_of_canonical(&m), "https://example.com/d.json");
+    send(outside, to, data.to_vec()).await;
+    e::follow_hires("pro").await.unwrap();
+    assert_eq!(e::hires_of("pro", 5).await.unwrap()[0].status, "submitted");
+    println!("hired job {hired}: funded, delivered and followed");
     let _ = (Bytes::new(), EvaluatorRouter::settleCall { jobId: U256::ZERO, evidence: Bytes::new() });
 }
