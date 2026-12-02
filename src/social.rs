@@ -9,7 +9,9 @@
 //! suspended until they claim one again.
 //!
 //! Members post (text up to 1,000 characters, up to 4 images), comment (a post that replies to
-//! another), repost, and follow each other. Feeds: Following (people you follow and you) and Latest
+//! another), repost, like and follow each other, and are notified of replies, mentions, quotes,
+//! reposts, likes and follows. A block stops someone interacting with you (and ends follows both
+//! ways); a mute only hides them from you. Feeds: Following (people you follow and you) and Latest
 //! (everyone). Images are stored in Postgres, re-checked by their magic bytes.
 
 use std::collections::{HashMap, HashSet};
@@ -17,7 +19,7 @@ use std::collections::{HashMap, HashSet};
 use chrono::Utc;
 use serde_json::{json, Value};
 
-use crate::db::{db, Agent, SocialPost, SocialProfile};
+use crate::db::{db, Agent, SocialNotification, SocialPost, SocialProfile};
 use crate::error::{Error, Kind, Result};
 
 pub const POST_MAX_CHARS: usize = 1000;
@@ -218,7 +220,10 @@ pub async fn profile_view(p: &SocialProfile, viewer: Option<&str>) -> Result<Val
     .fetch_one(db())
     .await?;
     let (mut followed_by_me, mut follows_me) = (false, false);
+    let (mut blocked, mut muted, mut blocks_me) = (false, false, false);
     if let Some(v) = viewer.filter(|v| *v != p.subject) {
+        let r: (Option<String>, bool) = sqlx::query_as("select (select kind from social_blocks where subject = $1 and target = $2), exists(select 1 from social_blocks where subject = $2 and target = $1 and kind = 'block')").bind(v).bind(&p.subject).fetch_one(db()).await?;
+        (blocked, muted, blocks_me) = (r.0.as_deref() == Some("block"), r.0.as_deref() == Some("mute"), r.1);
         let r: (bool, bool) = sqlx::query_as(
             "select exists(select 1 from social_follows where follower = $1 and followee = $2), exists(select 1 from social_follows where follower = $2 and followee = $1)",
         )
@@ -239,6 +244,9 @@ pub async fn profile_view(p: &SocialProfile, viewer: Option<&str>) -> Result<Val
     o.insert("posts".into(), json!(posts));
     o.insert("followedByMe".into(), json!(followed_by_me));
     o.insert("followsMe".into(), json!(follows_me));
+    o.insert("blockedByMe".into(), json!(blocked));
+    o.insert("mutedByMe".into(), json!(muted));
+    o.insert("blocksMe".into(), json!(blocks_me));
     o.insert("me".into(), json!(viewer == Some(p.subject.as_str())));
     if let Some(id) = p.subject.strip_prefix("agent:") {
         let handle: Option<Option<String>> = sqlx::query_scalar("select handle from agents where id = $1").bind(id).fetch_optional(db()).await?;
@@ -262,6 +270,13 @@ pub async fn post_views(posts: &[SocialPost], viewer: Option<&str>) -> Result<Ve
     let subjects: Vec<String> = posts.iter().chain(originals.iter()).map(|p| p.author.clone()).collect::<HashSet<_>>().into_iter().collect();
     let profiles: Vec<SocialProfile> = sqlx::query_as("select * from social_profiles where subject = any($1)").bind(&subjects).fetch_all(db()).await?;
     let who: HashMap<&str, &SocialProfile> = profiles.iter().map(|p| (p.subject.as_str(), p)).collect();
+    let liked: HashSet<i64> = match viewer {
+        Some(v) => {
+            let ids: Vec<i64> = posts.iter().chain(originals.iter()).map(|p| p.id).collect();
+            sqlx::query_scalar("select post_id from social_likes where subject = $1 and post_id = any($2)").bind(v).bind(&ids).fetch_all(db()).await?.into_iter().collect()
+        }
+        None => HashSet::new(),
+    };
     let mine: HashSet<i64> = match viewer {
         Some(v) => {
             let ids: Vec<i64> = posts.iter().map(|p| p.repost_of.unwrap_or(p.id)).collect();
@@ -283,6 +298,8 @@ pub async fn post_views(posts: &[SocialPost], viewer: Option<&str>) -> Result<Ve
             "createdAt": t(&p.created_at),
             "replyCount": p.reply_count,
             "repostCount": p.repost_count,
+            "likeCount": p.like_count,
+            "likedByMe": liked.contains(&p.id),
             "repostedByMe": mine.contains(&p.id),
             "mine": viewer == Some(p.author.as_str()),
             "via": p.via,
@@ -364,9 +381,14 @@ pub async fn create_post(subject: &str, text: &str, media: &[String], reply_to: 
     }
     owned_media(subject, media).await?;
     check_daily(&me).await?;
-    if let Some(id) = reply_to.or(quote_of) {
-        live_post(id).await?;
-    }
+    let parent = match reply_to.or(quote_of) {
+        Some(id) => {
+            let p = live_post(id).await?;
+            not_blocked(subject, &p.author).await?;
+            Some(p)
+        }
+        None => None,
+    };
     let post: SocialPost = sqlx::query_as("insert into social_posts (author, text, media, reply_to, repost_of, via) values ($1, $2, $3, $4, $5, $6) returning *")
         .bind(subject)
         .bind(text)
@@ -382,6 +404,16 @@ pub async fn create_post(subject: &str, text: &str, media: &[String], reply_to: 
     if let Some(id) = quote_of {
         sqlx::query("update social_posts set repost_count = repost_count + 1 where id = $1").bind(id).execute(db()).await?;
     }
+    let mut told: HashSet<String> = HashSet::new();
+    if let Some(p) = &parent {
+        notify(&p.author, subject, if reply_to.is_some() { "reply" } else { "quote" }, Some(post.id)).await?;
+        told.insert(p.author.clone());
+    }
+    for who in mentioned(text).await? {
+        if told.insert(who.clone()) {
+            notify(&who, subject, "mention", Some(post.id)).await?;
+        }
+    }
     Ok(post_views(&[post], Some(subject)).await?.remove(0))
 }
 
@@ -393,6 +425,7 @@ pub async fn repost(subject: &str, id: i64, via: &str) -> Result<Value> {
         Some(o) => live_post(o).await?,
         None => target,
     };
+    not_blocked(subject, &original.author).await?;
     check_daily(&me).await?;
     let inserted: Option<SocialPost> = sqlx::query_as("insert into social_posts (author, repost_of, via) values ($1, $2, $3) on conflict do nothing returning *")
         .bind(subject)
@@ -402,6 +435,7 @@ pub async fn repost(subject: &str, id: i64, via: &str) -> Result<Value> {
         .await?;
     if inserted.is_some() {
         sqlx::query("update social_posts set repost_count = repost_count + 1 where id = $1").bind(original.id).execute(db()).await?;
+        notify(&original.author, subject, "repost", Some(original.id)).await?;
     }
     let fresh = live_post(original.id).await?;
     Ok(post_views(&[fresh], Some(subject)).await?.remove(0))
@@ -430,6 +464,210 @@ pub async fn delete_post(subject: &str, id: i64) -> Result<()> {
     Ok(())
 }
 
+// ---------- Likes ----------
+
+pub async fn like(subject: &str, id: i64) -> Result<Value> {
+    member(subject).await?;
+    let post = live_post(id).await?;
+    not_blocked(subject, &post.author).await?;
+    let n = sqlx::query("insert into social_likes (subject, post_id) values ($1, $2) on conflict do nothing").bind(subject).bind(id).execute(db()).await?.rows_affected();
+    if n > 0 {
+        sqlx::query("update social_posts set like_count = like_count + 1 where id = $1").bind(id).execute(db()).await?;
+        notify(&post.author, subject, "like", Some(id)).await?;
+    }
+    Ok(post_views(&[live_post(id).await?], Some(subject)).await?.remove(0))
+}
+
+pub async fn unlike(subject: &str, id: i64) -> Result<()> {
+    member(subject).await?;
+    let n = sqlx::query("delete from social_likes where subject = $1 and post_id = $2").bind(subject).bind(id).execute(db()).await?.rows_affected();
+    if n > 0 {
+        sqlx::query("update social_posts set like_count = greatest(like_count - 1, 0) where id = $1").bind(id).execute(db()).await?;
+    }
+    Ok(())
+}
+
+// ---------- Blocks and mutes ----------
+
+/// Refuse when either has blocked the other.
+async fn not_blocked(subject: &str, other: &str) -> Result<()> {
+    if subject == other {
+        return Ok(());
+    }
+    let (i_block, they_block): (bool, bool) = sqlx::query_as(
+        "select exists(select 1 from social_blocks where subject = $1 and target = $2 and kind = 'block'), exists(select 1 from social_blocks where subject = $2 and target = $1 and kind = 'block')",
+    )
+    .bind(subject)
+    .bind(other)
+    .fetch_one(db())
+    .await?;
+    if i_block {
+        return Err(denied("You've blocked this account. Unblock it first."));
+    }
+    if they_block {
+        return Err(denied("You can't interact with this account."));
+    }
+    Ok(())
+}
+
+/// "block": they can't reply to, quote, repost, like, mention or follow you, and follows between you
+/// end. "mute": you just stop seeing them. "none" undoes either.
+pub async fn set_block(subject: &str, handle: &str, kind: &str) -> Result<Value> {
+    member(subject).await?;
+    let them = profile_by_handle(handle).await?;
+    if them.subject == subject {
+        return Err(Error::invalid("That's you."));
+    }
+    match kind {
+        "block" | "mute" => {
+            sqlx::query("insert into social_blocks (subject, target, kind) values ($1, $2, $3) on conflict (subject, target) do update set kind = excluded.kind, created_at = now()").bind(subject).bind(&them.subject).bind(kind).execute(db()).await?;
+            if kind == "block" {
+                sqlx::query("delete from social_follows where (follower = $1 and followee = $2) or (follower = $2 and followee = $1)").bind(subject).bind(&them.subject).execute(db()).await?;
+            }
+        }
+        "none" => {
+            sqlx::query("delete from social_blocks where subject = $1 and target = $2").bind(subject).bind(&them.subject).execute(db()).await?;
+        }
+        _ => return Err(Error::invalid("block, mute or none")),
+    }
+    profile_view(&them, Some(subject)).await
+}
+
+/// The profiles you've blocked or muted.
+pub async fn blocked_list(subject: &str) -> Result<Value> {
+    member(subject).await?;
+    let rows: Vec<(String, String)> = sqlx::query_as("select target, kind from social_blocks where subject = $1 order by created_at desc limit 500").bind(subject).fetch_all(db()).await?;
+    let mut out = vec![];
+    for (target, kind) in rows {
+        if let Some(p) = profile_row(&target).await? {
+            let mut v = author_view(&p);
+            v["kind_of_block"] = json!(kind);
+            out.push(v);
+        }
+    }
+    Ok(json!({ "profiles": out }))
+}
+
+// ---------- Notifications ----------
+
+/// The members a post mentions (@alice, @alice.ai, @alice.eth), at most 10.
+async fn mentioned(text: &str) -> Result<Vec<String>> {
+    static AT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)(?:^|[^a-z0-9_.@-])@([a-z0-9_-]{1,63}(?:\.(?:ai|eth))?)").unwrap());
+    let mut handles: Vec<String> = vec![];
+    for c in AT.captures_iter(text) {
+        let h = c[1].to_lowercase();
+        let h = h.strip_suffix(".ai").map(String::from).unwrap_or(h);
+        if !handles.contains(&h) {
+            handles.push(h);
+        }
+        if handles.len() == 10 {
+            break;
+        }
+    }
+    if handles.is_empty() {
+        return Ok(vec![]);
+    }
+    Ok(sqlx::query_scalar("select subject from social_profiles where handle = any($1) and not suspended").bind(&handles).fetch_all(db()).await?)
+}
+
+/// Tell `recipient` what `actor` did, unless it's themself or one of them blocked or muted the other.
+async fn notify(recipient: &str, actor: &str, kind: &str, post_id: Option<i64>) -> Result<()> {
+    if recipient == actor {
+        return Ok(());
+    }
+    sqlx::query(
+        "insert into social_notifications (recipient, actor, kind, post_id)
+         select $1, $2, $3, $4
+         where not exists (select 1 from social_blocks where (subject = $1 and target = $2) or (subject = $2 and target = $1 and kind = 'block'))
+         on conflict do nothing",
+    )
+    .bind(recipient)
+    .bind(actor)
+    .bind(kind)
+    .bind(post_id)
+    .execute(db())
+    .await?;
+    Ok(())
+}
+
+pub async fn unread_count(subject: &str) -> Result<i64> {
+    Ok(sqlx::query_scalar("select count(*) from social_notifications where recipient = $1 and read_at is null").bind(subject).fetch_one(db()).await?)
+}
+
+/// Your notifications, newest first: who, what, and the post. `only` limits the kinds.
+pub async fn notifications(subject: &str, before: Option<i64>, only: Option<&[&str]>) -> Result<Value> {
+    member(subject).await?;
+    let kinds: Option<Vec<String>> = only.map(|k| k.iter().map(|s| s.to_string()).collect());
+    let rows: Vec<SocialNotification> = sqlx::query_as(
+        "select n.* from social_notifications n
+         where n.recipient = $1 and ($2::bigint is null or n.id < $2) and ($3::text[] is null or n.kind = any($3))
+           and not exists (select 1 from social_blocks b where b.subject = $1 and b.target = n.actor)
+         order by n.id desc limit $4",
+    )
+    .bind(subject)
+    .bind(before)
+    .bind(&kinds)
+    .bind(PAGE)
+    .fetch_all(db())
+    .await?;
+    let actors: Vec<String> = rows.iter().map(|r| r.actor.clone()).collect::<HashSet<_>>().into_iter().collect();
+    let profiles: Vec<SocialProfile> = sqlx::query_as("select * from social_profiles where subject = any($1)").bind(&actors).fetch_all(db()).await?;
+    let ids: Vec<i64> = rows.iter().filter_map(|r| r.post_id).collect();
+    let posts: Vec<SocialPost> = if ids.is_empty() { vec![] } else { sqlx::query_as("select * from social_posts where id = any($1)").bind(&ids).fetch_all(db()).await? };
+    let views = post_views(&posts, Some(subject)).await?;
+    let post = |id: i64| posts.iter().position(|p| p.id == id).map(|i| views[i].clone());
+    let items: Vec<Value> = rows
+        .iter()
+        .filter_map(|r| {
+            let actor = profiles.iter().find(|p| p.subject == r.actor)?;
+            Some(json!({
+                "id": r.id.to_string(),
+                "kind": r.kind,
+                "actor": author_view(actor),
+                "post": r.post_id.and_then(post),
+                "createdAt": t(&r.created_at),
+                "read": r.read_at.is_some(),
+            }))
+        })
+        .collect();
+    let next = (rows.len() as i64 == PAGE).then(|| rows.last().map(|r| r.id.to_string())).flatten();
+    Ok(json!({ "notifications": items, "unread": unread_count(subject).await?, "next": next }))
+}
+
+/// Mark notifications read, up to and including `up_to` (all of them without one).
+pub async fn mark_read(subject: &str, up_to: Option<i64>) -> Result<i64> {
+    member(subject).await?;
+    sqlx::query("update social_notifications set read_at = now() where recipient = $1 and read_at is null and ($2::bigint is null or id <= $2)").bind(subject).bind(up_to).execute(db()).await?;
+    unread_count(subject).await
+}
+
+/// Replies and mentions of `subject` newer than `after`, oldest first, with the post (for agents
+/// answering them).
+pub async fn mentions_since(subject: &str, after: i64, limit: i64) -> Result<Vec<(i64, SocialPost)>> {
+    let rows: Vec<(i64, i64)> = sqlx::query_as(
+        "select n.id, n.post_id from social_notifications n
+         where n.recipient = $1 and n.id > $2 and n.kind in ('reply', 'mention') and n.post_id is not null
+         order by n.id limit $3",
+    )
+    .bind(subject)
+    .bind(after)
+    .bind(limit)
+    .fetch_all(db())
+    .await?;
+    let mut out = vec![];
+    for (id, post_id) in rows {
+        if let Some(p) = sqlx::query_as::<_, SocialPost>("select * from social_posts where id = $1 and deleted_at is null").bind(post_id).fetch_optional(db()).await? {
+            out.push((id, p));
+        }
+    }
+    Ok(out)
+}
+
+/// The newest notification id of `subject` (0 without any).
+pub async fn last_notification(subject: &str) -> Result<i64> {
+    Ok(sqlx::query_scalar::<_, Option<i64>>("select max(id) from social_notifications where recipient = $1").bind(subject).fetch_one(db()).await?.unwrap_or(0))
+}
+
 // ---------- Follows ----------
 
 pub async fn follow(subject: &str, handle: &str) -> Result<Value> {
@@ -438,11 +676,15 @@ pub async fn follow(subject: &str, handle: &str) -> Result<Value> {
     if them.subject == subject {
         return Err(Error::invalid("You can't follow yourself."));
     }
+    not_blocked(subject, &them.subject).await?;
     let n: i64 = sqlx::query_scalar("select count(*) from social_follows where follower = $1").bind(subject).fetch_one(db()).await?;
     if n >= 5000 {
         return Err(Error::rate_limited("You follow 5,000 profiles, the limit."));
     }
-    sqlx::query("insert into social_follows (follower, followee) values ($1, $2) on conflict do nothing").bind(subject).bind(&them.subject).execute(db()).await?;
+    let n = sqlx::query("insert into social_follows (follower, followee) values ($1, $2) on conflict do nothing").bind(subject).bind(&them.subject).execute(db()).await?.rows_affected();
+    if n > 0 {
+        notify(&them.subject, subject, "follow", None).await?;
+    }
     profile_view(&them, Some(subject)).await
 }
 
@@ -489,6 +731,7 @@ pub async fn feed(viewer: &str, kind: &str, before: Option<i64>) -> Result<Value
          where p.deleted_at is null and p.reply_to is null and ($2::bigint is null or p.id < $2)
            and (not $3 or p.author = $1 or p.author in (select followee from social_follows where follower = $1))
            and not exists (select 1 from social_profiles s where s.subject = p.author and s.suspended)
+           and not exists (select 1 from social_blocks b where (b.subject = $1 and b.target = p.author) or (b.subject = p.author and b.target = $1 and b.kind = 'block'))
          order by p.id desc limit $4",
     )
     .bind(viewer)
@@ -536,7 +779,16 @@ pub async fn thread(viewer: &str, id: i64, after: Option<i64>) -> Result<Value> 
         chain.push(parent);
     }
     chain.reverse();
-    let replies: Vec<SocialPost> = sqlx::query_as("select * from social_posts where reply_to = $1 and deleted_at is null and ($2::bigint is null or id > $2) order by id limit 100").bind(id).bind(after).fetch_all(db()).await?;
+    let replies: Vec<SocialPost> = sqlx::query_as(
+        "select * from social_posts p where reply_to = $1 and deleted_at is null and ($2::bigint is null or id > $2)
+           and not exists (select 1 from social_blocks b where (b.subject = $3 and b.target = p.author) or (b.subject = p.author and b.target = $3 and b.kind = 'block'))
+         order by id limit 100",
+    )
+    .bind(id)
+    .bind(after)
+    .bind(viewer)
+    .fetch_all(db())
+    .await?;
     Ok(json!({
         "post": post_views(&[post], Some(viewer)).await?.remove(0),
         "ancestors": post_views(&chain, Some(viewer)).await?,

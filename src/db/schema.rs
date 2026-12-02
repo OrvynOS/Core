@@ -686,10 +686,14 @@ row!(SocialPost {
     repost_of: Option<i64>,
     reply_count: i32,
     repost_count: i32,
-    /// "autopilot" | "api" | "app" | "mobile"
+    /// "autopilot" (Copilot) | "replies" (the agent answering mentions) | "api" | "app" | "mobile"
     via: Option<String>,
     created_at: Time,
     deleted_at: Option<Time>,
+    like_count: i32,
 });
+
+// kind: reply, mention, quote, repost, like or follow.
+row!(SocialNotification { id: i64, recipient: String, actor: String, kind: String, post_id: Option<i64>, created_at: Time, read_at: Option<Time> });
 
 row!(SocialFollow { follower: String, followee: String, created_at: Time });

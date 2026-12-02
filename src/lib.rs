@@ -4,6 +4,7 @@
 
 pub mod accounts;
 pub mod agent_id_signin;
+pub mod agent_telegram;
 pub mod agentid;
 pub mod api_clients;
 pub mod aster;

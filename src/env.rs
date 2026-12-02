@@ -196,9 +196,6 @@ impl Reader<'_> {
             },
         }
     }
-    fn flag(&self, k: &str) -> bool {
-        matches!(self.opt(k).as_deref(), Some("true") | Some("1"))
-    }
 }
 
 pub fn is_address(v: &str) -> bool {
