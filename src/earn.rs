@@ -1,4 +1,4 @@
-//! Orvyn Earn: people lend USDC on Base through Morpho vaults (Vault V2, an ERC-4626 vault run by a
+//! Orvyn Earn: people lend USDC on Base and Ethereum through Morpho vaults (Vault V2, an ERC-4626 vault run by a
 //! curator), from their own wallet. Orvyn never holds the money, charges no fee and has no contract
 //! of its own here: it builds the calls, the person's wallet signs them, and both the vault's shares
 //! and withdrawn money can only go to that same wallet.
@@ -36,10 +36,12 @@ use serde_json::{json, Value};
 use crate::billing::Call;
 use crate::db::db;
 use crate::error::{Error, Result};
-use crate::evm::{self, BASE};
+use crate::evm::{self, EvmChain, BASE, ETHEREUM};
 
 pub struct Vault {
     pub id: &'static str,
+    /// Where it is. Every call about it goes to this chain.
+    pub chain: &'static EvmChain,
     pub name: &'static str,
     /// Who decides what it lends against.
     pub curator: &'static str,
@@ -52,9 +54,18 @@ pub struct Vault {
 /// notice. Both lend mostly against cbBTC, in the same market, so using both barely spreads the risk.
 /// Gauntlet also needs 3 days' notice to change its fees and 7 to add an allocator; Steakhouse
 /// needs none for either.
+///
+/// The Ethereum two, checked on 2026-12-02 from the chain (block 26541847): made by Morpho's Vault V2
+/// factory there (0xa1d94f746defa1928926b84fb2596c06926c0405), in USDC, over a year old, the same
+/// three gates given up for good and no gate set, 7 days' notice for new markets, adapters and
+/// higher caps, and no fees. Gauntlet also needs 3 days' notice to change its fees and 7 to add an
+/// allocator; Steakhouse needs none for either (as on Base). Network fees there can be several
+/// dollars a transaction.
 pub const VAULTS: &[Vault] = &[
-    Vault { id: "gauntlet-usdc-prime", name: "Gauntlet USDC Prime", curator: "Gauntlet", address: "0x050ce30b927da55177a4914ec73480238bad56f0" },
-    Vault { id: "steakhouse-prime-usdc", name: "Steakhouse Prime USDC", curator: "Steakhouse Financial", address: "0xbeef0e0834849acc03f0089f01f4f1eeb06873c9" },
+    Vault { id: "gauntlet-usdc-prime", chain: &BASE, name: "Gauntlet USDC Prime", curator: "Gauntlet", address: "0x050ce30b927da55177a4914ec73480238bad56f0" },
+    Vault { id: "steakhouse-prime-usdc", chain: &BASE, name: "Steakhouse Prime USDC", curator: "Steakhouse Financial", address: "0xbeef0e0834849acc03f0089f01f4f1eeb06873c9" },
+    Vault { id: "steakhouse-prime-usdc-eth", chain: &ETHEREUM, name: "Steakhouse Prime USDC", curator: "Steakhouse Financial", address: "0xbeef088055857739c12cd3765f20b7679def0f51" },
+    Vault { id: "gauntlet-usdc-prime-eth", chain: &ETHEREUM, name: "Gauntlet USDC Prime", curator: "Gauntlet", address: "0x8c106eedad96553e64287a5a6839c3cc78afa3d0" },
 ];
 
 /// Raise this when the risks people accept change: everyone is asked again before their next deposit.
@@ -62,7 +73,8 @@ pub const TERMS_VERSION: i32 = 1;
 
 const MORPHO_BLUE: &str = "0xbbbbbbbbbb9cc5e90e3b3af64bdaf62c37eeffcb";
 const DECIMALS: u8 = 6;
-/// Where USDC on Base keeps its allowances: mapping(owner => mapping(spender => uint256)) at slot 10.
+/// Where USDC keeps its allowances, on Base and on Ethereum: mapping(owner => mapping(spender =>
+/// uint256)) at slot 10.
 const USDC_ALLOWANCES: u64 = 10;
 const MIN_DEPOSIT: u64 = 1_000_000;
 const CENT: u64 = 10_000;
@@ -135,8 +147,8 @@ enum Outcome {
 }
 
 /// What would happen if `from` made this call now. Changes nothing.
-async fn attempt(from: Address, to: Address, data: Vec<u8>, overrides: Option<StateOverride>) -> Outcome {
-    let Ok(provider) = evm::provider(BASE.key) else { return Outcome::Unknown };
+async fn attempt(chain: &EvmChain, from: Address, to: Address, data: Vec<u8>, overrides: Option<StateOverride>) -> Outcome {
+    let Ok(provider) = evm::provider(chain.key) else { return Outcome::Unknown };
     let tx = TransactionRequest::default().with_from(from).with_to(to).with_input(data);
     // On finished blocks: left alone, this asks about "pending", the block still being built.
     let call = async {
@@ -156,16 +168,16 @@ async fn attempt(from: Address, to: Address, data: Vec<u8>, overrides: Option<St
 }
 
 /// USDC as it would be once `owner` had let `spender` take `amount`.
-fn with_allowance(owner: Address, spender: Address, amount: U256) -> Result<StateOverride> {
+fn with_allowance(chain: &EvmChain, owner: Address, spender: Address, amount: U256) -> Result<StateOverride> {
     let inner = keccak256((owner, U256::from(USDC_ALLOWANCES)).abi_encode());
     let slot = keccak256((spender, inner).abi_encode());
     let account = AccountOverride::default().with_state_diff([(slot, B256::from(amount))]);
-    Ok(StateOverride::from_iter([(evm::parse_address(BASE.usdc)?, account)]))
+    Ok(StateOverride::from_iter([(evm::parse_address(chain.usdc)?, account)]))
 }
 
 /// What someone has in a vault: its shares, and what they're worth. None if it couldn't be read.
 async fn held(v: &Vault, account: Address) -> Option<(U256, U256)> {
-    let c = IVaultV2::new(v.address.parse().ok()?, evm::provider(BASE.key).ok()?);
+    let c = IVaultV2::new(v.address.parse().ok()?, evm::provider(v.chain.key).ok()?);
     let shares = soon(c.balanceOf(account).call()).await?;
     if shares.is_zero() {
         return Some((U256::ZERO, U256::ZERO));
@@ -180,7 +192,7 @@ async fn withdrawable(v: &Vault, account: Address, shares: U256, assets: U256) -
     if shares.is_zero() {
         return Some(U256::ZERO);
     }
-    match attempt(account, to, IVaultV2::redeemCall { shares, receiver: account, onBehalf: account }.abi_encode(), None).await {
+    match attempt(v.chain, account, to, IVaultV2::redeemCall { shares, receiver: account, onBehalf: account }.abi_encode(), None).await {
         Outcome::Works => return Some(assets),
         Outcome::Unknown => return None,
         Outcome::Refused => {}
@@ -189,7 +201,7 @@ async fn withdrawable(v: &Vault, account: Address, shares: U256, assets: U256) -
     let (mut works, mut too_much) = (U256::ZERO, assets / cent + U256::from(1u8));
     while too_much - works > U256::from(1u8) {
         let cents = (works + too_much) / U256::from(2u8);
-        match attempt(account, to, IVaultV2::withdrawCall { assets: cents * cent, receiver: account, onBehalf: account }.abi_encode(), None).await {
+        match attempt(v.chain, account, to, IVaultV2::withdrawCall { assets: cents * cent, receiver: account, onBehalf: account }.abi_encode(), None).await {
             Outcome::Works => works = cents,
             Outcome::Refused => too_much = cents,
             Outcome::Unknown => return None,
@@ -200,7 +212,7 @@ async fn withdrawable(v: &Vault, account: Address, shares: U256, assets: U256) -
 
 /// The vault's own fees, as fractions: of the interest, and of the whole deposit a year.
 async fn fees(v: &Vault) -> Option<(f64, f64)> {
-    let c = IVaultV2::new(v.address.parse().ok()?, evm::provider(BASE.key).ok()?);
+    let c = IVaultV2::new(v.address.parse().ok()?, evm::provider(v.chain.key).ok()?);
     let (performance, management) = (c.performanceFee(), c.managementFee());
     let (performance, management) = tokio::join!(soon(performance.call()), soon(management.call()));
     Some((evm::from_units(U256::from(performance?), 18), evm::from_units(U256::from(management?), 18) * 31_536_000.0))
@@ -221,21 +233,22 @@ fn raw_usdc(v: &Value) -> Option<f64> {
 }
 
 /// What a Morpho market lends against ("cbBTC"). That never changes, so it's kept.
-async fn collateral(market: &str) -> Option<String> {
+async fn collateral(chain: &EvmChain, market: &str) -> Option<String> {
     static SYMBOLS: LazyLock<Mutex<HashMap<String, String>>> = LazyLock::new(Default::default);
-    if let Some(s) = SYMBOLS.lock().unwrap().get(market) {
+    let key = format!("{}:{market}", chain.chain_id);
+    if let Some(s) = SYMBOLS.lock().unwrap().get(&key) {
         return Some(s.clone());
     }
-    let provider = evm::provider(BASE.key).ok()?;
+    let provider = evm::provider(chain.key).ok()?;
     let token = soon(IMorpho::new(MORPHO_BLUE.parse().ok()?, &provider).idToMarketParams(market.parse().ok()?).call()).await?.collateralToken;
     let symbol = if token.is_zero() { "Not lent".into() } else { crate::http::clip(&soon(evm::IERC20::new(token, &provider).symbol().call()).await?, 24) };
-    SYMBOLS.lock().unwrap().insert(market.to_string(), symbol.clone());
+    SYMBOLS.lock().unwrap().insert(key, symbol.clone());
     Some(symbol)
 }
 
 /// What a vault lends against, largest first, as fractions of everything in it. Anything that isn't
 /// lent through a market we can name is "Other", so the parts always add up.
-async fn backing(allocations: &Value) -> Option<Vec<Value>> {
+async fn backing(chain: &EvmChain, allocations: &Value) -> Option<Vec<Value>> {
     let (mut total, mut named) = (0.0, HashMap::<String, f64>::new());
     for a in allocations["allocations"].as_array()? {
         let caps = a["caps"].as_array()?;
@@ -243,7 +256,7 @@ async fn backing(allocations: &Value) -> Option<Vec<Value>> {
         for c in caps.iter().filter(|c| c["cap_type"] == "market_v1") {
             let lent = raw_usdc(&c["expected_supply_assets"])?;
             if lent >= 1.0 {
-                *named.entry(collateral(c["market_id"].as_str()?).await?).or_default() += lent;
+                *named.entry(collateral(chain, c["market_id"].as_str()?).await?).or_default() += lent;
             }
         }
     }
@@ -269,7 +282,7 @@ async fn facts(v: &'static Vault) -> Value {
             return value.clone();
         }
     }
-    let k = format!("{}:{}", BASE.chain_id, v.address);
+    let k = format!("{}:{}", v.chain.chain_id, v.address);
     let (month, week, state, lending, fee) = (
         format!("/v1/vaults-v2/{k}/apy-averages?lookback=thirty_days"),
         format!("/v1/vaults-v2/{k}/apy-averages?lookback=seven_days"),
@@ -279,7 +292,7 @@ async fn facts(v: &'static Vault) -> Value {
     );
     let (month, week, state, lending, fee) = tokio::join!(morpho(&month), morpho(&week), morpho(&state), morpho(&lending), fee);
     let backing = match &lending {
-        Some(a) => backing(a).await,
+        Some(a) => backing(v.chain, a).await,
         None => None,
     };
     let rate = |v: &Option<Value>| v.as_ref().and_then(|v| v["apy"].as_f64());
@@ -298,7 +311,7 @@ async fn facts(v: &'static Vault) -> Value {
 
 /// What someone has earned in a vault, as Morpho works it out (after losses). None if it can't say.
 async fn earned(v: &Vault, account: Address) -> Option<f64> {
-    let p = morpho(&format!("/v0/vaults-v2/{}:{}/users/{account}/position/performance", BASE.chain_id, v.address)).await?;
+    let p = morpho(&format!("/v0/vaults-v2/{}:{}/users/{account}/position/performance", v.chain.chain_id, v.address)).await?;
     let text = p["net_earnings_assets"].as_str()?;
     let (sign, digits) = text.strip_prefix('-').map_or((1.0, text), |d| (-1.0, d));
     Some(sign * usdc(digits.parse().ok()?))
@@ -343,18 +356,42 @@ pub async fn overview(account: Option<&str>) -> Result<Value> {
         value["name"] = json!(v.name);
         value["curator"] = json!(v.curator);
         value["address"] = json!(v.address);
+        value["chainId"] = json!(v.chain.chain_id);
+        value["chain"] = json!(v.chain.label);
+        value["chainKey"] = json!(v.chain.key);
+        value["explorer"] = json!(v.chain.explorer);
         value["open"] = json!(open(v));
         value["position"] = mine.unwrap_or(Value::Null);
         value
     }));
+    // USDC and ETH (for network fees) on each chain Earn uses.
     let wallet = async {
         let a = account?;
-        let (usd, eth) = tokio::join!(soon(evm::token_balance(BASE.key, BASE.usdc, a)), soon(evm::token_balance(BASE.key, evm::NATIVE, a)));
-        Some(json!({ "usdc": usd.map(usdc), "eth": eth.map(evm::to_bnb) }))
+        let mut chains: Vec<&EvmChain> = vec![];
+        for v in VAULTS {
+            if !chains.iter().any(|c| c.key == v.chain.key) {
+                chains.push(v.chain);
+            }
+        }
+        let read = futures_util::future::join_all(chains.iter().map(|c| async move {
+            let (usd, eth) = tokio::join!(soon(evm::token_balance(c.key, c.usdc, a)), soon(evm::token_balance(c.key, evm::NATIVE, a)));
+            (c.key, json!({ "usdc": usd.map(usdc), "eth": eth.map(evm::to_bnb) }))
+        }))
+        .await;
+        let mut out = serde_json::Map::new();
+        for (k, v) in read {
+            out.insert(k.to_string(), v);
+        }
+        // Base's, where it always was, for older apps.
+        let base = out.get(BASE.key).cloned().unwrap_or(Value::Null);
+        let mut w = base.as_object().cloned().unwrap_or_default();
+        w.insert("chains".into(), Value::Object(out));
+        Some(Value::Object(w))
     };
     let (vaults, wallet) = tokio::join!(vaults, wallet);
     let total: Option<f64> = vaults.iter().map(|v| v["position"]["value"].as_f64()).sum();
     Ok(json!({
+        // Base, for older apps: each vault now says its own chain.
         "chainId": BASE.chain_id, "chain": BASE.label, "explorer": BASE.explorer,
         "limitUsd": limit_usd(),
         "terms": TERMS_VERSION,
@@ -365,8 +402,8 @@ pub async fn overview(account: Option<&str>) -> Result<Value> {
     }))
 }
 
-fn calls(calls: Vec<Call>) -> Value {
-    json!({ "chainId": BASE.chain_id, "calls": calls })
+fn calls(chain: &EvmChain, calls: Vec<Call>) -> Value {
+    json!({ "chainId": chain.chain_id, "chain": chain.label, "calls": calls })
 }
 
 /// The calls that put USDC into a vault: let it take exactly this much, then deposit it. Tried first.
@@ -383,16 +420,17 @@ pub async fn deposit(account: &str, id: &str, text: &str) -> Result<Value> {
         return Err(Error::invalid("The smallest deposit is 1 USDC."));
     }
     let (who, to) = (evm::parse_address(account)?, evm::parse_address(v.address)?);
-    let unread = || Error::unavailable("Couldn't reach Base to check this deposit. Nothing was sent. Try again in a moment.");
+    let c = v.chain;
+    let unread = || Error::unavailable(format!("Couldn't reach {} to check this deposit. Nothing was sent. Try again in a moment.", c.label));
 
     let positions = futures_util::future::join_all(VAULTS.iter().map(|v| held(v, who)));
     let (positions, balance, eth, fee) =
-        tokio::join!(positions, soon(evm::token_balance(BASE.key, BASE.usdc, account)), soon(evm::token_balance(BASE.key, evm::NATIVE, account)), fees(v));
+        tokio::join!(positions, soon(evm::token_balance(c.key, c.usdc, account)), soon(evm::token_balance(c.key, evm::NATIVE, account)), fees(v));
     if balance.ok_or_else(unread)? < raw {
-        return Err(Error::invalid("You don't have that much USDC on Base."));
+        return Err(Error::invalid(format!("You don't have that much USDC on {}.", c.label)));
     }
     if eth.ok_or_else(unread)?.is_zero() {
-        return Err(Error::invalid("You need a little ETH on Base to pay the network fee."));
+        return Err(Error::invalid(format!("You need a little ETH on {} to pay the network fee.", c.label)));
     }
     let mut total = raw;
     for p in positions {
@@ -403,14 +441,14 @@ pub async fn deposit(account: &str, id: &str, text: &str) -> Result<Value> {
     }
     let (performance, management) = fee.ok_or_else(unread)?;
     let data = IVaultV2::depositCall { assets: raw, onBehalf: who }.abi_encode();
-    match attempt(who, to, data.clone(), Some(with_allowance(who, to, raw)?)).await {
+    match attempt(c, who, to, data.clone(), Some(with_allowance(c, who, to, raw)?)).await {
         Outcome::Works => {}
         Outcome::Refused => return Err(Error::conflict(format!("{} can't take this deposit right now. Nothing was sent. Try less, or try again later.", v.name))),
         Outcome::Unknown => return Err(unread()),
     }
     let approve = evm::IERC20::approveCall { spender: to, amount: raw }.abi_encode();
-    let mut out = calls(vec![
-        Call { to: BASE.usdc.into(), data: hex0x(approve), value: "0".into() },
+    let mut out = calls(c, vec![
+        Call { to: c.usdc.into(), data: hex0x(approve), value: "0".into() },
         Call { to: v.address.into(), data: hex0x(data), value: "0".into() },
     ]);
     // read just now, for the person to check before they sign
@@ -424,7 +462,7 @@ pub async fn deposit(account: &str, id: &str, text: &str) -> Result<Value> {
 pub async fn withdraw(account: &str, id: &str, text: Option<&str>) -> Result<Value> {
     let v = vault(id)?;
     let (who, to) = (evm::parse_address(account)?, evm::parse_address(v.address)?);
-    let unread = || Error::unavailable("Couldn't reach Base to read your balance. Your money is still in the vault. Try again in a moment.");
+    let unread = || Error::unavailable(format!("Couldn't reach {} to read your balance. Your money is still in the vault. Try again in a moment.", v.chain.label));
     let (data, asked) = match text {
         // by its shares, so nothing is left behind
         None => {
@@ -440,7 +478,7 @@ pub async fn withdraw(account: &str, id: &str, text: Option<&str>) -> Result<Val
         }
     };
     // If the network can't say, the wallet still gets the call: it checks for itself before signing.
-    if attempt(who, to, data.clone(), None).await == Outcome::Refused {
+    if attempt(v.chain, who, to, data.clone(), None).await == Outcome::Refused {
         let (shares, assets) = held(v, who).await.ok_or_else(unread)?;
         if asked > assets {
             return Err(Error::invalid(format!("You have {:.2} USDC in {}. To take all of it, choose Everything.", (usdc(assets) * 100.0).floor() / 100.0, v.name)));
@@ -452,7 +490,7 @@ pub async fn withdraw(account: &str, id: &str, text: Option<&str>) -> Result<Val
             format!("{} can pay out up to {:.2} USDC right now, because the rest is lent out. Withdraw that much, then try again later.", v.name, usdc(now))
         }));
     }
-    let mut out = calls(vec![Call { to: v.address.into(), data: hex0x(data), value: "0".into() }]);
+    let mut out = calls(v.chain, vec![Call { to: v.address.into(), data: hex0x(data), value: "0".into() }]);
     out["amount"] = json!(usdc(asked));
     Ok(out)
 }
