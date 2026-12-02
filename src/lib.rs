@@ -25,6 +25,7 @@ pub mod ens;
 pub mod env;
 pub mod environment;
 pub mod erc8004;
+pub mod erc8183;
 pub mod error;
 pub mod evm;
 pub mod external_agents;

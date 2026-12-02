@@ -9,6 +9,7 @@
 
 pub mod aster;
 pub mod config;
+pub mod erc8183;
 pub mod grants;
 pub mod guard;
 pub mod jobs;

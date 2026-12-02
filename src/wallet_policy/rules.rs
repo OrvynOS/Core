@@ -180,6 +180,9 @@ pub async fn check_evm_transaction(tx: &TxRequest, agent: &EvmAgent, grant: Opti
     if let Some(s) = jobs::check_jobs_transaction(&to, data, value, agent, &mut spends)? {
         return ok(s, spends);
     }
+    if let Some(s) = super::erc8183::check_erc8183_transaction(&to, data, value, agent, &mut spends)? {
+        return ok(s, spends);
+    }
     if let Some(s) = venus::check_venus_transaction(&to, data, value, &mut spends)? {
         return ok(s, spends);
     }
@@ -241,6 +244,12 @@ pub async fn check_evm_transaction(tx: &TxRequest, agent: &EvmAgent, grant: Opti
                     return Err(refuse("approval above the daily payment cap"));
                 }
                 return ok(format!("approve {} of {to} for the jobs escrow", a.amount), spends);
+            }
+            if super::erc8183::is_erc8183_approval(&to, &spender) {
+                if usd_micros(a.amount) > c.daily_cap_pay_usd {
+                    return Err(refuse("approval above the daily payment cap"));
+                }
+                return ok(format!("approve {} of {to} for ERC-8183 escrow", a.amount), spends);
             }
             if let Some(s) = trade::check_trade_approval(&to, &a.spender.to_string(), a.amount)? {
                 return ok(s, spends);
