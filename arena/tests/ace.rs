@@ -59,13 +59,45 @@ fn better_bots_are_faster() {
 #[test]
 fn nobody_moves_before_the_lights() {
     let t = Track::new(&TRACKS[0]);
-    let full = Input { pedal: 1, steer: 1.0, nitro: true, drift: false }.encode();
+    let full = Input { pedal: 1, steer: 1.0, nitro: true, drift: false, reset: false }.encode();
     let mut inputs = vec![full; COUNTDOWN as usize];
     let early = ace::replay(&t, &CARS[0], 0, &inputs);
     let grid = ace::Car::on_grid(&t, &CARS[0], 0);
     assert_eq!(early.progress, grid.progress(&t));
     inputs.extend(vec![full; 60]);
     assert!(ace::replay(&t, &CARS[0], 0, &inputs).progress != grid.progress(&t));
+}
+
+#[test]
+fn a_car_off_the_road_can_be_put_back() {
+    let t = Track::new(&TRACKS[0]);
+    let car = &CARS[0];
+    let go = |steer: f64| Input { pedal: 1, steer, ..Default::default() }.encode();
+    let reset = Input { reset: true, ..Default::default() }.encode();
+    assert_eq!(Input::decode(reset).reset, true);
+    assert_eq!(Input::decode(go(0.0)).reset, false, "no other input is a reset");
+    // full lock left from the start: off the road
+    let mut inputs = vec![go(-1.0); (COUNTDOWN + 4 * HZ) as usize];
+    let mut c = ace::Car::on_grid(&t, car, 0);
+    for (i, b) in inputs.iter().enumerate() {
+        c.step(&t, Input::decode(*b), i as u32);
+    }
+    assert!(c.offroad || c.lateral.abs() > t.def.width / 2.0, "it left the road ({:.1} m out)", c.lateral);
+    let s = c.s;
+    c.step(&t, Input::decode(reset), inputs.len() as u32);
+    assert_eq!((c.lateral, c.speed, c.offroad), (0.0, 0.0, false), "back on the centre line, stopped");
+    assert!((c.s - s).abs() < 1.0, "where it was along the lap: no skipping ahead");
+    // not again for 3 seconds
+    for _ in 0..HZ {
+        c.step(&t, Input::decode(go(-1.0)), inputs.len() as u32 + 1);
+    }
+    let before = (c.x, c.z);
+    c.step(&t, Input::decode(reset), inputs.len() as u32 + HZ);
+    assert!(c.speed != 0.0 || (c.x, c.z) != before, "a second reset within the cooldown does nothing");
+    // the server replays a race with resets exactly
+    inputs.push(reset);
+    inputs.extend(vec![go(0.0); 120]);
+    assert_eq!(ace::replay(&t, car, 0, &inputs), ace::replay(&t, car, 0, &inputs));
 }
 
 #[test]

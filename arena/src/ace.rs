@@ -27,7 +27,8 @@ const PI: f64 = core::f64::consts::PI;
 
 // ---------- Input ----------
 
-/// One tick of driving, packed in a byte: bits 0-1 pedal (0 coast, 1 throttle, 2 brake/reverse),
+/// One tick of driving, packed in a byte: bits 0-1 pedal (0 coast, 1 throttle, 2 brake/reverse,
+/// 3 reset: put the car back on the track, see [`Car::step`]),
 /// bits 2-5 steering (0..=14, 7 is straight, 0 full left, 14 full right), bit 6 nitro, bit 7 drift.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Input {
@@ -35,18 +36,20 @@ pub struct Input {
     pub steer: f64,
     pub nitro: bool,
     pub drift: bool,
+    /// Back on the track (pedal 3). Old races never sent it, so they replay unchanged.
+    pub reset: bool,
 }
 
 impl Input {
     pub fn decode(b: u8) -> Input {
         let pedal = b & 3;
         let s = ((b >> 2) & 15).min(14) as f64;
-        Input { pedal: if pedal == 3 { 0 } else { pedal }, steer: (s - 7.0) / 7.0, nitro: b & 64 != 0, drift: b & 128 != 0 }
+        Input { pedal: if pedal == 3 { 0 } else { pedal }, steer: (s - 7.0) / 7.0, nitro: b & 64 != 0, drift: b & 128 != 0, reset: pedal == 3 }
     }
 
     pub fn encode(&self) -> u8 {
         let s = (libm::round(self.steer.clamp(-1.0, 1.0) * 7.0) + 7.0) as u8;
-        (self.pedal & 3) | (s << 2) | if self.nitro { 64 } else { 0 } | if self.drift { 128 } else { 0 }
+        (if self.reset { 3 } else { self.pedal & 3 }) | (s << 2) | if self.nitro { 64 } else { 0 } | if self.drift { 128 } else { 0 }
     }
 }
 
@@ -305,7 +308,14 @@ pub struct Car {
     pub wall_hits: u32,
     pub best_lap: Option<u32>,
     pub lap_started: u32,
+    /// the tick of its last reset (0: never)
+    pub last_reset: u32,
 }
+
+/// The least time between two resets: 3 seconds.
+pub const RESET_COOLDOWN: u32 = 3 * HZ;
+/// A car may only be reset when it's off the road or nearly stopped (m/s).
+pub const RESET_BELOW: f64 = 4.0;
 
 impl Car {
     /// A car on the grid, `slot` places behind the line (two columns).
@@ -338,6 +348,7 @@ impl Car {
             wall_hits: 0,
             best_lap: None,
             lap_started: 0,
+            last_reset: 0,
         }
     }
 
@@ -351,10 +362,30 @@ impl Car {
         if self.finished.is_some() {
             // after the flag: roll to a stop on the racing line
             self.speed *= 0.985;
-            self.integrate(track, Input { pedal: 0, steer: 0.0, nitro: false, drift: false }, false);
+            self.integrate(track, Input { pedal: 0, steer: 0.0, nitro: false, drift: false, reset: false }, false);
             return;
         }
         if tick < COUNTDOWN {
+            return;
+        }
+        // Reset: a car that's off the road or stuck goes back to the centre line where it is along
+        // the lap, facing the way the track runs, at a standstill. Not more than once every 3 s, so
+        // it can't be used to skip ahead, and losing all its speed is the price.
+        if input.reset && (self.offroad || self.speed.abs() < RESET_BELOW) && (self.last_reset == 0 || tick - self.last_reset >= RESET_COOLDOWN) {
+            let (i, cx, cz, cy, tx, tz) = track.at(self.s);
+            self.x = cx;
+            self.z = cz;
+            self.y = cy;
+            self.heading = libm::atan2(tz, tx);
+            self.vx = 0.0;
+            self.vz = 0.0;
+            self.speed = 0.0;
+            self.slip = 0.0;
+            self.steer = 0.0;
+            self.lateral = 0.0;
+            self.offroad = false;
+            self.hint = i;
+            self.last_reset = tick;
             return;
         }
         self.integrate(track, input, true);
@@ -527,7 +558,7 @@ impl Bot {
         let straight = self.max_curvature(track, car.s, 120.0) < 0.004;
         let nitro = straight && car.nitro > 0.3 - 0.2 * self.skill && pedal == 1;
         let drift = !straight && k > 0.018 && v > 28.0 && self.skill > 0.4;
-        Input { pedal, steer, nitro, drift }.encode()
+        Input { pedal, steer, nitro, drift, reset: false }.encode()
     }
 
     fn curvature(&self, track: &Track, from: f64, span: f64) -> f64 {
