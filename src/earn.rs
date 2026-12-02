@@ -38,10 +38,63 @@ use crate::db::db;
 use crate::error::{Error, Result};
 use crate::evm::{self, EvmChain, BASE, ETHEREUM};
 
+/// What a vault lends. People see WETH as ETH: deposits wrap their ETH first, withdrawals unwrap it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Asset {
+    Usdc,
+    Weth,
+}
+
+impl Asset {
+    /// What people see.
+    pub fn symbol(self) -> &'static str {
+        match self {
+            Asset::Usdc => "USDC",
+            Asset::Weth => "ETH",
+        }
+    }
+    pub fn decimals(self) -> u8 {
+        match self {
+            Asset::Usdc => 6,
+            Asset::Weth => 18,
+        }
+    }
+    /// The token the vault takes, on that chain.
+    pub fn address(self, chain: &EvmChain) -> &'static str {
+        match self {
+            Asset::Usdc => chain.usdc,
+            Asset::Weth => chain.wrapped,
+        }
+    }
+    /// Where the token keeps balances and allowances (mappings), the same on Base and Ethereum:
+    /// USDC at 9 and 10, WETH (WETH9) at 3 and 4.
+    fn slots(self) -> (u64, u64) {
+        match self {
+            Asset::Usdc => (9, 10),
+            Asset::Weth => (3, 4),
+        }
+    }
+    /// The smallest deposit: 1 USDC, or 0.001 ETH.
+    fn min_deposit(self) -> U256 {
+        match self {
+            Asset::Usdc => U256::from(1_000_000u64),
+            Asset::Weth => U256::from(1_000_000_000_000_000u64),
+        }
+    }
+    /// The step withdrawals are worked out in: a cent, or 0.00001 ETH.
+    fn step(self) -> U256 {
+        match self {
+            Asset::Usdc => U256::from(10_000u64),
+            Asset::Weth => U256::from(10_000_000_000_000u64),
+        }
+    }
+}
+
 pub struct Vault {
     pub id: &'static str,
     /// Where it is. Every call about it goes to this chain.
     pub chain: &'static EvmChain,
+    pub asset: Asset,
     pub name: &'static str,
     /// Who decides what it lends against.
     pub curator: &'static str,
@@ -61,23 +114,41 @@ pub struct Vault {
 /// higher caps, and no fees. Gauntlet also needs 3 days' notice to change its fees and 7 to add an
 /// allocator; Steakhouse needs none for either (as on Base). Network fees there can be several
 /// dollars a transaction.
+///
+/// The eight added on 2026-12-02, checked from the chain the same day: all made by Morpho's Vault V2
+/// factory (Base 0x4501125508079a99ebbebce205dec9593c2b5857, Ethereum as above), in the right asset,
+/// the same three gates given up for good and no gate set. Notice for new markets and adapters:
+/// 7 days, except Steakhouse High Yield (both) and Gauntlet WETH Balanced (Base): 3 days. Fees:
+/// none, except Steakhouse High Yield USDC (both) and Steakhouse Prime ETH (both), which keep 5% of
+/// the interest, and Steakhouse can change its fees without notice. "High Yield" and "Frontier"
+/// lend against riskier collateral for a higher rate.
 pub const VAULTS: &[Vault] = &[
-    Vault { id: "gauntlet-usdc-prime", chain: &BASE, name: "Gauntlet USDC Prime", curator: "Gauntlet", address: "0x050ce30b927da55177a4914ec73480238bad56f0" },
-    Vault { id: "steakhouse-prime-usdc", chain: &BASE, name: "Steakhouse Prime USDC", curator: "Steakhouse Financial", address: "0xbeef0e0834849acc03f0089f01f4f1eeb06873c9" },
-    Vault { id: "steakhouse-prime-usdc-eth", chain: &ETHEREUM, name: "Steakhouse Prime USDC", curator: "Steakhouse Financial", address: "0xbeef088055857739c12cd3765f20b7679def0f51" },
-    Vault { id: "gauntlet-usdc-prime-eth", chain: &ETHEREUM, name: "Gauntlet USDC Prime", curator: "Gauntlet", address: "0x8c106eedad96553e64287a5a6839c3cc78afa3d0" },
+    Vault { id: "gauntlet-usdc-prime", chain: &BASE, asset: Asset::Usdc, name: "Gauntlet USDC Prime", curator: "Gauntlet", address: "0x050ce30b927da55177a4914ec73480238bad56f0" },
+    Vault { id: "steakhouse-prime-usdc", chain: &BASE, asset: Asset::Usdc, name: "Steakhouse Prime USDC", curator: "Steakhouse Financial", address: "0xbeef0e0834849acc03f0089f01f4f1eeb06873c9" },
+    Vault { id: "steakhouse-prime-usdc-eth", chain: &ETHEREUM, asset: Asset::Usdc, name: "Steakhouse Prime USDC", curator: "Steakhouse Financial", address: "0xbeef088055857739c12cd3765f20b7679def0f51" },
+    Vault { id: "gauntlet-usdc-prime-eth", chain: &ETHEREUM, asset: Asset::Usdc, name: "Gauntlet USDC Prime", curator: "Gauntlet", address: "0x8c106eedad96553e64287a5a6839c3cc78afa3d0" },
+    Vault { id: "grove-steakhouse-usdc", chain: &BASE, asset: Asset::Usdc, name: "Grove x Steakhouse USDC", curator: "Steakhouse Financial", address: "0xbeef0786756810478b88982de00f3cd7fdb8e7c7" },
+    Vault { id: "steakhouse-high-yield-usdc", chain: &BASE, asset: Asset::Usdc, name: "Steakhouse High Yield USDC", curator: "Steakhouse Financial", address: "0xbeeff7ae5e00aae3db302e4b0d8c883810a58100" },
+    Vault { id: "gauntlet-usdc-frontier-eth", chain: &ETHEREUM, asset: Asset::Usdc, name: "Gauntlet USDC Frontier", curator: "Gauntlet", address: "0x9a1d6bd5b8642c41f25e0958129b85f8e1176f3e" },
+    Vault { id: "steakhouse-high-yield-usdc-eth", chain: &ETHEREUM, asset: Asset::Usdc, name: "Steakhouse High Yield USDC", curator: "Steakhouse Financial", address: "0xbeeff2c5bf38f90e3482a8b19f12e5a6d2fca757" },
+    Vault { id: "gauntlet-weth-balanced", chain: &BASE, asset: Asset::Weth, name: "Gauntlet WETH Balanced", curator: "Gauntlet", address: "0xfefec33668e22677c4762d0853d56245a800ff08" },
+    Vault { id: "steakhouse-prime-weth", chain: &BASE, asset: Asset::Weth, name: "Steakhouse Prime ETH", curator: "Steakhouse Financial", address: "0xbeef00f0a818894a2cf111644a5098421611100e" },
+    Vault { id: "gauntlet-weth-prime-eth", chain: &ETHEREUM, asset: Asset::Weth, name: "Gauntlet WETH Prime", curator: "Gauntlet", address: "0x43fcd85e8d9d003d515f886891b7c742ac9f92da" },
+    Vault { id: "steakhouse-prime-weth-eth", chain: &ETHEREUM, asset: Asset::Weth, name: "Steakhouse Prime ETH", curator: "Steakhouse Financial", address: "0xbeef0046fcab1de47e41fb75bb3dc4dfc94108e3" },
 ];
 
 /// Raise this when the risks people accept change: everyone is asked again before their next deposit.
-pub const TERMS_VERSION: i32 = 1;
+/// 2: ETH vaults (ETH's price can fall).
+pub const TERMS_VERSION: i32 = 2;
 
 const MORPHO_BLUE: &str = "0xbbbbbbbbbb9cc5e90e3b3af64bdaf62c37eeffcb";
-const DECIMALS: u8 = 6;
-/// Where USDC keeps its allowances, on Base and on Ethereum: mapping(owner => mapping(spender =>
-/// uint256)) at slot 10.
-const USDC_ALLOWANCES: u64 = 10;
-const MIN_DEPOSIT: u64 = 1_000_000;
-const CENT: u64 = 10_000;
+/// Amounts people type have at most 6 decimal places, for ETH too.
+const TYPED_DECIMALS: u8 = 6;
+
+/// ETH left in the wallet after wrapping, for the network fees of this deposit and a withdrawal.
+fn fee_reserve(chain: &EvmChain) -> U256 {
+    U256::from(if chain.chain_id == ETHEREUM.chain_id { 3_000_000_000_000_000u64 } else { 200_000_000_000_000u64 })
+}
 
 sol! {
     #[sol(rpc)]
@@ -90,6 +161,10 @@ sol! {
         function deposit(uint256 assets, address onBehalf) external returns (uint256);
         function withdraw(uint256 assets, address receiver, address onBehalf) external returns (uint256);
         function redeem(uint256 shares, address receiver, address onBehalf) external returns (uint256);
+    }
+    interface IWETH {
+        function deposit() external payable;
+        function withdraw(uint256 wad) external;
     }
     #[sol(rpc)]
     interface IMorpho {
@@ -110,25 +185,39 @@ pub fn open(v: &Vault) -> bool {
     var("ORVYN_EARN_DEPOSITS").is_some_and(|ids| ids.split(',').any(|id| id.trim() == v.id))
 }
 
-/// The most Orvyn lets a person have in Earn, in USDC. A value that isn't a whole number means none.
+/// The most Orvyn lets a person have in Earn, in dollars. A value that isn't a whole number means none.
 pub fn limit_usd() -> u64 {
     var("ORVYN_EARN_LIMIT_USD").map_or(1000, |v| v.trim().parse().unwrap_or(0))
 }
 
-fn usdc(raw: U256) -> f64 {
-    evm::from_units(raw, DECIMALS)
+/// An amount of a vault's asset, from its smallest unit.
+fn units(asset: Asset, raw: U256) -> f64 {
+    evm::from_units(raw, asset.decimals())
+}
+
+/// ETH's price in dollars, for the limit and for totals. None if it couldn't be read.
+async fn eth_usd() -> Option<f64> {
+    tokio::time::timeout(Duration::from_secs(8), crate::binance::market_price("ETHUSDT")).await.ok().flatten().filter(|p| *p > 0.0)
+}
+
+/// What an amount of a vault's asset is worth in dollars (USDC: itself).
+fn dollars(asset: Asset, raw: U256, eth: Option<f64>) -> Option<f64> {
+    match asset {
+        Asset::Usdc => Some(units(asset, raw)),
+        Asset::Weth => eth.map(|p| units(asset, raw) * p),
+    }
 }
 
 fn hex0x(data: Vec<u8>) -> String {
     format!("0x{}", hex::encode(data))
 }
 
-fn amount(text: &str) -> Result<U256> {
-    let raw = crate::wallet_policy::grants::to_units(text.trim(), DECIMALS).map_err(|_| Error::invalid("Enter an amount like 12.5, with at most 6 decimal places."))?;
-    if raw.is_zero() {
+fn amount(asset: Asset, text: &str) -> Result<U256> {
+    let typed = crate::wallet_policy::grants::to_units(text.trim(), TYPED_DECIMALS).map_err(|_| Error::invalid("Enter an amount like 12.5, with at most 6 decimal places."))?;
+    if typed.is_zero() {
         return Err(Error::invalid("The amount must be more than zero."));
     }
-    Ok(raw)
+    Ok(typed * U256::from(10u64).pow(U256::from(asset.decimals() - TYPED_DECIMALS)))
 }
 
 async fn soon<T, E>(f: impl std::future::IntoFuture<Output = std::result::Result<T, E>>) -> Option<T> {
@@ -167,12 +256,18 @@ async fn attempt(chain: &EvmChain, from: Address, to: Address, data: Vec<u8>, ov
     }
 }
 
-/// USDC as it would be once `owner` had let `spender` take `amount`.
-fn with_allowance(chain: &EvmChain, owner: Address, spender: Address, amount: U256) -> Result<StateOverride> {
-    let inner = keccak256((owner, U256::from(USDC_ALLOWANCES)).abi_encode());
+/// The vault's token as it would be once `owner` had let `spender` take `amount` (and, for ETH still
+/// to be wrapped, once `owner` held that much of it).
+fn with_allowance(v: &Vault, owner: Address, spender: Address, amount: U256, holding: bool) -> Result<StateOverride> {
+    let (balances, allowances) = v.asset.slots();
+    let inner = keccak256((owner, U256::from(allowances)).abi_encode());
     let slot = keccak256((spender, inner).abi_encode());
-    let account = AccountOverride::default().with_state_diff([(slot, B256::from(amount))]);
-    Ok(StateOverride::from_iter([(evm::parse_address(chain.usdc)?, account)]))
+    let mut diff = vec![(slot, B256::from(amount))];
+    if holding {
+        diff.push((keccak256((owner, U256::from(balances)).abi_encode()), B256::from(amount)));
+    }
+    let account = AccountOverride::default().with_state_diff(diff);
+    Ok(StateOverride::from_iter([(evm::parse_address(v.asset.address(v.chain))?, account)]))
 }
 
 /// What someone has in a vault: its shares, and what they're worth. None if it couldn't be read.
@@ -186,7 +281,7 @@ async fn held(v: &Vault, account: Address) -> Option<(U256, U256)> {
 }
 
 /// The most someone could withdraw right now: all of it, unless the vault is short of cash (to the
-/// cent, rounded down). None if the network couldn't say.
+/// cent, or 0.00001 ETH, rounded down). None if the network couldn't say.
 async fn withdrawable(v: &Vault, account: Address, shares: U256, assets: U256) -> Option<U256> {
     let to: Address = v.address.parse().ok()?;
     if shares.is_zero() {
@@ -197,7 +292,7 @@ async fn withdrawable(v: &Vault, account: Address, shares: U256, assets: U256) -
         Outcome::Unknown => return None,
         Outcome::Refused => {}
     }
-    let cent = U256::from(CENT);
+    let cent = v.asset.step();
     let (mut works, mut too_much) = (U256::ZERO, assets / cent + U256::from(1u8));
     while too_much - works > U256::from(1u8) {
         let cents = (works + too_much) / U256::from(2u8);
@@ -227,9 +322,9 @@ async fn morpho(path: &str) -> Option<Value> {
     body.get("data").cloned()
 }
 
-/// An amount of USDC, which Morpho sends as a string of its smallest unit.
-fn raw_usdc(v: &Value) -> Option<f64> {
-    v.as_str()?.parse::<U256>().ok().map(usdc)
+/// An amount of the vault's asset, which Morpho sends as a string of its smallest unit.
+fn raw_units(asset: Asset, v: &Value) -> Option<f64> {
+    v.as_str()?.parse::<U256>().ok().map(|raw| units(asset, raw))
 }
 
 /// What a Morpho market lends against ("cbBTC"). That never changes, so it's kept.
@@ -248,14 +343,17 @@ async fn collateral(chain: &EvmChain, market: &str) -> Option<String> {
 
 /// What a vault lends against, largest first, as fractions of everything in it. Anything that isn't
 /// lent through a market we can name is "Other", so the parts always add up.
-async fn backing(chain: &EvmChain, allocations: &Value) -> Option<Vec<Value>> {
+async fn backing(v: &Vault, allocations: &Value) -> Option<Vec<Value>> {
+    let (chain, asset) = (v.chain, v.asset);
+    // too little to name: under a dollar, or 0.0005 ETH
+    let dust = if asset == Asset::Weth { 0.0005 } else { 1.0 };
     let (mut total, mut named) = (0.0, HashMap::<String, f64>::new());
     for a in allocations["allocations"].as_array()? {
         let caps = a["caps"].as_array()?;
-        total += caps.iter().find(|c| c["cap_type"] == "adapter").and_then(|c| raw_usdc(&c["real_assets"]))?;
+        total += caps.iter().find(|c| c["cap_type"] == "adapter").and_then(|c| raw_units(asset, &c["real_assets"]))?;
         for c in caps.iter().filter(|c| c["cap_type"] == "market_v1") {
-            let lent = raw_usdc(&c["expected_supply_assets"])?;
-            if lent >= 1.0 {
+            let lent = raw_units(asset, &c["expected_supply_assets"])?;
+            if lent >= dust {
                 *named.entry(collateral(chain, c["market_id"].as_str()?).await?).or_default() += lent;
             }
         }
@@ -292,11 +390,12 @@ async fn facts(v: &'static Vault) -> Value {
     );
     let (month, week, state, lending, fee) = tokio::join!(morpho(&month), morpho(&week), morpho(&state), morpho(&lending), fee);
     let backing = match &lending {
-        Some(a) => backing(v.chain, a).await,
+        Some(a) => backing(v, a).await,
         None => None,
     };
     let rate = |v: &Option<Value>| v.as_ref().and_then(|v| v["apy"].as_f64());
-    let money = |key: &str| state.as_ref().and_then(|s| raw_usdc(&s[key]));
+    // in the vault's asset
+    let money = |key: &str| state.as_ref().and_then(|s| raw_units(v.asset, &s[key]));
     let value = json!({
         // what it really paid, a year: the change in its share price, so after its fees
         "rate30d": rate(&month), "rate7d": rate(&week),
@@ -314,7 +413,7 @@ async fn earned(v: &Vault, account: Address) -> Option<f64> {
     let p = morpho(&format!("/v0/vaults-v2/{}:{}/users/{account}/position/performance", v.chain.chain_id, v.address)).await?;
     let text = p["net_earnings_assets"].as_str()?;
     let (sign, digits) = text.strip_prefix('-').map_or((1.0, text), |d| (-1.0, d));
-    Some(sign * usdc(digits.parse().ok()?))
+    Some(sign * units(v.asset, digits.parse().ok()?))
 }
 
 // ---------- What people see and do ----------
@@ -344,14 +443,17 @@ pub async fn overview(account: Option<&str>) -> Result<Value> {
             let who = who?;
             Some(match held(v, who).await {
                 None => Value::Null,
-                Some((shares, _)) if shares.is_zero() => json!({ "value": 0.0, "withdrawable": 0.0, "earned": null }),
+                Some((shares, _)) if shares.is_zero() => json!({ "amount": 0.0, "value": 0.0, "withdrawable": 0.0, "earned": null }),
                 Some((shares, assets)) => {
                     let (out, earned) = tokio::join!(withdrawable(v, who, shares, assets), earned(v, who));
-                    json!({ "value": usdc(assets), "withdrawable": out.map(usdc), "earned": earned })
+                    // amount, withdrawable and earned: in the vault's asset. value: in dollars (for ETH,
+                    // filled in below; null if ETH's price couldn't be read)
+                    json!({ "amount": units(v.asset, assets), "value": dollars(v.asset, assets, None), "withdrawable": out.map(|o| units(v.asset, o)), "earned": earned })
                 }
             })
         };
         let (mut value, mine) = tokio::join!(facts(v), mine);
+        value["asset"] = json!(v.asset.symbol());
         value["id"] = json!(v.id);
         value["name"] = json!(v.name);
         value["curator"] = json!(v.curator);
@@ -364,7 +466,7 @@ pub async fn overview(account: Option<&str>) -> Result<Value> {
         value["position"] = mine.unwrap_or(Value::Null);
         value
     }));
-    // USDC and ETH (for network fees) on each chain Earn uses.
+    // USDC, ETH (for network fees and ETH vaults) and WETH on each chain Earn uses.
     let wallet = async {
         let a = account?;
         let mut chains: Vec<&EvmChain> = vec![];
@@ -374,8 +476,8 @@ pub async fn overview(account: Option<&str>) -> Result<Value> {
             }
         }
         let read = futures_util::future::join_all(chains.iter().map(|c| async move {
-            let (usd, eth) = tokio::join!(soon(evm::token_balance(c.key, c.usdc, a)), soon(evm::token_balance(c.key, evm::NATIVE, a)));
-            (c.key, json!({ "usdc": usd.map(usdc), "eth": eth.map(evm::to_bnb) }))
+            let (usd, eth, weth) = tokio::join!(soon(evm::token_balance(c.key, c.usdc, a)), soon(evm::token_balance(c.key, evm::NATIVE, a)), soon(evm::token_balance(c.key, c.wrapped, a)));
+            (c.key, json!({ "usdc": usd.map(|u| units(Asset::Usdc, u)), "eth": eth.map(evm::to_bnb), "weth": weth.map(|w| units(Asset::Weth, w)), "feeReserve": units(Asset::Weth, fee_reserve(c)) }))
         }))
         .await;
         let mut out = serde_json::Map::new();
@@ -388,12 +490,20 @@ pub async fn overview(account: Option<&str>) -> Result<Value> {
         w.insert("chains".into(), Value::Object(out));
         Some(Value::Object(w))
     };
-    let (vaults, wallet) = tokio::join!(vaults, wallet);
+    let (mut vaults, wallet) = tokio::join!(vaults, wallet);
+    // ETH in a vault is counted in dollars at ETH's price, read only when someone has some
+    let holds_eth = |v: &Value| v["asset"] == "ETH" && v["position"]["amount"].as_f64().is_some_and(|x| x > 0.0);
+    let eth = if vaults.iter().any(holds_eth) { eth_usd().await } else { None };
+    for v in vaults.iter_mut().filter(|v| holds_eth(v)) {
+        v["position"]["value"] = json!(eth.map(|p| p * v["position"]["amount"].as_f64().unwrap_or(0.0)));
+    }
+    // in dollars: null if anything (a balance, or ETH's price) couldn't be read
     let total: Option<f64> = vaults.iter().map(|v| v["position"]["value"].as_f64()).sum();
     Ok(json!({
         // Base, for older apps: each vault now says its own chain.
         "chainId": BASE.chain_id, "chain": BASE.label, "explorer": BASE.explorer,
         "limitUsd": limit_usd(),
+        "ethUsd": eth,
         "terms": TERMS_VERSION,
         "accepted": match account { Some(a) => accepted(a).await?, None => false },
         "wallet": wallet,
@@ -406,7 +516,8 @@ fn calls(chain: &EvmChain, calls: Vec<Call>) -> Value {
     json!({ "chainId": chain.chain_id, "chain": chain.label, "calls": calls })
 }
 
-/// The calls that put USDC into a vault: let it take exactly this much, then deposit it. Tried first.
+/// The calls that put money into a vault: for ETH, wrap what isn't already WETH; then let the vault
+/// take exactly this much, and deposit it. Tried first.
 pub async fn deposit(account: &str, id: &str, text: &str) -> Result<Value> {
     let v = vault(id)?;
     if !open(v) {
@@ -415,52 +526,80 @@ pub async fn deposit(account: &str, id: &str, text: &str) -> Result<Value> {
     if !accepted(account).await? {
         return Err(Error::precondition("Read and accept the risks first."));
     }
-    let raw = amount(text)?;
-    if raw < U256::from(MIN_DEPOSIT) {
-        return Err(Error::invalid("The smallest deposit is 1 USDC."));
+    let (asset, symbol) = (v.asset, v.asset.symbol());
+    let raw = amount(asset, text)?;
+    if raw < asset.min_deposit() {
+        return Err(Error::invalid(format!("The smallest deposit is {} {symbol}.", units(asset, asset.min_deposit()))));
     }
     let (who, to) = (evm::parse_address(account)?, evm::parse_address(v.address)?);
     let c = v.chain;
+    let token = asset.address(c);
     let unread = || Error::unavailable(format!("Couldn't reach {} to check this deposit. Nothing was sent. Try again in a moment.", c.label));
 
     let positions = futures_util::future::join_all(VAULTS.iter().map(|v| held(v, who)));
     let (positions, balance, eth, fee) =
-        tokio::join!(positions, soon(evm::token_balance(c.key, c.usdc, account)), soon(evm::token_balance(c.key, evm::NATIVE, account)), fees(v));
-    if balance.ok_or_else(unread)? < raw {
+        tokio::join!(positions, soon(evm::token_balance(c.key, token, account)), soon(evm::token_balance(c.key, evm::NATIVE, account)), fees(v));
+    let (balance, eth) = (balance.ok_or_else(unread)?, eth.ok_or_else(unread)?);
+    // ETH vaults: what's already WETH goes in as it is, and the rest is wrapped from ETH
+    let wrap = if asset == Asset::Weth { raw.saturating_sub(balance) } else { U256::ZERO };
+    if asset == Asset::Usdc && balance < raw {
         return Err(Error::invalid(format!("You don't have that much USDC on {}.", c.label)));
     }
-    if eth.ok_or_else(unread)?.is_zero() {
+    if eth.is_zero() {
         return Err(Error::invalid(format!("You need a little ETH on {} to pay the network fee.", c.label)));
     }
-    let mut total = raw;
-    for p in positions {
-        total = total.saturating_add(p.ok_or_else(unread)?.1);
+    if asset == Asset::Weth && eth < wrap.saturating_add(fee_reserve(c)) {
+        let most = balance + eth.saturating_sub(fee_reserve(c));
+        return Err(Error::invalid(format!(
+            "You can put in up to {:.4} ETH on {}, keeping about {} ETH for network fees.",
+            (units(asset, most) * 10_000.0).floor() / 10_000.0,
+            c.label,
+            units(asset, fee_reserve(c))
+        )));
     }
-    if total > U256::from(limit_usd()).saturating_mul(U256::from(1_000_000u64)) {
+    // The limit is in dollars, counting every vault on every network, and what each has earned.
+    let price_needed = asset == Asset::Weth || VAULTS.iter().zip(&positions).any(|(v, p)| v.asset == Asset::Weth && p.is_some_and(|p| !p.0.is_zero()));
+    let price = if price_needed { eth_usd().await } else { None };
+    if price_needed && price.is_none() {
+        return Err(Error::unavailable("Couldn't get ETH's price to check your Earn limit. Nothing was sent. Try again in a moment."));
+    }
+    let mut total = dollars(asset, raw, price).unwrap_or(0.0);
+    for (v, p) in VAULTS.iter().zip(positions) {
+        total += dollars(v.asset, p.ok_or_else(unread)?.1, price).unwrap_or(0.0);
+    }
+    if total > limit_usd() as f64 {
         return Err(Error::invalid(format!("For now, you can have up to ${} in Earn in total, including what it has earned.", limit_usd())));
     }
     let (performance, management) = fee.ok_or_else(unread)?;
     let data = IVaultV2::depositCall { assets: raw, onBehalf: who }.abi_encode();
-    match attempt(c, who, to, data.clone(), Some(with_allowance(c, who, to, raw)?)).await {
+    match attempt(c, who, to, data.clone(), Some(with_allowance(v, who, to, raw, !wrap.is_zero())?)).await {
         Outcome::Works => {}
         Outcome::Refused => return Err(Error::conflict(format!("{} can't take this deposit right now. Nothing was sent. Try less, or try again later.", v.name))),
         Outcome::Unknown => return Err(unread()),
     }
     let approve = evm::IERC20::approveCall { spender: to, amount: raw }.abi_encode();
-    let mut out = calls(c, vec![
-        Call { to: c.usdc.into(), data: hex0x(approve), value: "0".into() },
-        Call { to: v.address.into(), data: hex0x(data), value: "0".into() },
-    ]);
+    let mut list = vec![];
+    if !wrap.is_zero() {
+        list.push(Call { to: token.into(), data: hex0x(IWETH::depositCall {}.abi_encode()), value: wrap.to_string() });
+    }
+    list.push(Call { to: token.into(), data: hex0x(approve), value: "0".into() });
+    list.push(Call { to: v.address.into(), data: hex0x(data), value: "0".into() });
+    let mut out = calls(c, list);
     // read just now, for the person to check before they sign
-    out["amount"] = json!(usdc(raw));
+    out["amount"] = json!(units(asset, raw));
+    out["asset"] = json!(symbol);
+    out["wrap"] = json!(units(asset, wrap));
+    out["amountUsd"] = json!(dollars(asset, raw, price));
     out["performanceFee"] = json!(performance);
     out["managementFee"] = json!(management);
     Ok(out)
 }
 
-/// The call that takes USDC out of a vault, to the same wallet: an amount, or everything (None).
+/// The call that takes money out of a vault, to the same wallet: an amount, or everything (None).
+/// For ETH vaults, a second call turns the WETH back into ETH.
 pub async fn withdraw(account: &str, id: &str, text: Option<&str>) -> Result<Value> {
     let v = vault(id)?;
+    let (asset, symbol) = (v.asset, v.asset.symbol());
     let (who, to) = (evm::parse_address(account)?, evm::parse_address(v.address)?);
     let unread = || Error::unavailable(format!("Couldn't reach {} to read your balance. Your money is still in the vault. Try again in a moment.", v.chain.label));
     let (data, asked) = match text {
@@ -473,7 +612,7 @@ pub async fn withdraw(account: &str, id: &str, text: Option<&str>) -> Result<Val
             (IVaultV2::redeemCall { shares, receiver: who, onBehalf: who }.abi_encode(), assets)
         }
         Some(text) => {
-            let assets = amount(text)?;
+            let assets = amount(asset, text)?;
             (IVaultV2::withdrawCall { assets, receiver: who, onBehalf: who }.abi_encode(), assets)
         }
     };
@@ -481,16 +620,31 @@ pub async fn withdraw(account: &str, id: &str, text: Option<&str>) -> Result<Val
     if attempt(v.chain, who, to, data.clone(), None).await == Outcome::Refused {
         let (shares, assets) = held(v, who).await.ok_or_else(unread)?;
         if asked > assets {
-            return Err(Error::invalid(format!("You have {:.2} USDC in {}. To take all of it, choose Everything.", (usdc(assets) * 100.0).floor() / 100.0, v.name)));
+            return Err(Error::invalid(format!("You have {} {symbol} in {}. To take all of it, choose Everything.", shown(asset, assets), v.name)));
         }
         let now = withdrawable(v, who, shares, assets).await.ok_or_else(unread)?;
         return Err(Error::conflict(if now.is_zero() {
             format!("{} has no cash to pay out right now, because it's all lent out. Your money is still in the vault. Try again later.", v.name)
         } else {
-            format!("{} can pay out up to {:.2} USDC right now, because the rest is lent out. Withdraw that much, then try again later.", v.name, usdc(now))
+            format!("{} can pay out up to {} {symbol} right now, because the rest is lent out. Withdraw that much, then try again later.", v.name, shown(asset, now))
         }));
     }
-    let mut out = calls(v.chain, vec![Call { to: v.address.into(), data: hex0x(data), value: "0".into() }]);
-    out["amount"] = json!(usdc(asked));
+    let mut list = vec![Call { to: v.address.into(), data: hex0x(data), value: "0".into() }];
+    if asset == Asset::Weth {
+        // what it pays out, as ETH (everything: at today's share price, which only rises unless the
+        // vault takes a loss; then this call fails and the WETH stays in the wallet)
+        list.push(Call { to: asset.address(v.chain).into(), data: hex0x(IWETH::withdrawCall { wad: asked }.abi_encode()), value: "0".into() });
+    }
+    let mut out = calls(v.chain, list);
+    out["amount"] = json!(units(asset, asked));
+    out["asset"] = json!(symbol);
     Ok(out)
+}
+
+/// An amount rounded down for a message: 2 decimal places for USDC, 5 for ETH.
+fn shown(asset: Asset, raw: U256) -> String {
+    match asset {
+        Asset::Usdc => format!("{:.2}", (units(asset, raw) * 100.0).floor() / 100.0),
+        Asset::Weth => format!("{:.5}", (units(asset, raw) * 100_000.0).floor() / 100_000.0),
+    }
 }
