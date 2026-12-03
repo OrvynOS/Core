@@ -58,7 +58,7 @@ async fn row_types_match_the_tables() {
         ShieldedKey => "shielded_keys", OauthClient => "oauth_clients", OauthGrant => "oauth_grants", OauthCode => "oauth_codes",
         OauthRefreshToken => "oauth_refresh_tokens", OauthDeviceCode => "oauth_device_codes", AgentCard => "agent_cards",
         CreditEntry => "credit_ledger", InferenceKey => "inference_keys", ChatThread => "chat_turn_threads", ChatTurnMessage => "chat_turn_messages",
-        SocialProfile => "social_profiles", SocialPost => "social_posts", SocialFollow => "social_follows", SocialNotification => "social_notifications",
+        SocialProfile => "social_profiles", SocialPost => "social_posts", SocialFollow => "social_follows", SocialNotification => "social_notifications", SocialSettings => "social_settings", SocialConversation => "social_conversations", SocialConversationMember => "social_conversation_members", SocialMessage => "social_messages", SocialTip => "social_tips", SocialDraft => "social_drafts", SocialCommunity => "social_communities", SocialCommunityMember => "social_community_members", SocialReport => "social_reports",
         VynSettings => "vyn_settings", VynMemory => "vyn_memories", VynRoutine => "vyn_routines", VynNotice => "vyn_notices",
         VynChannel => "vyn_channels", VynLinkCode => "vyn_link_codes", VynThread => "vyn_threads", VynMessage => "vyn_messages",
         ExternalAgentKey => "external_agent_keys", RngNode => "rng_nodes", RngPartial => "rng_partials", RngRound => "rng_rounds",

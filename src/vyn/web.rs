@@ -98,6 +98,16 @@ pub fn page_text(html: &str) -> String {
 }
 
 pub async fn read_web(raw: &str) -> Result<Value, String> {
+    let (url, kind, body) = fetch_page(raw, MAX_BYTES).await?;
+    let title = TITLE.captures(&body).map(|c| c[1].trim().to_string()).unwrap_or_default();
+    let text = if kind.contains("html") { page_text(&body) } else { body };
+    let n = text.encode_utf16().count();
+    Ok(json!({ "url": url, "title": page_text(&title), "text": text.chars().take(MAX_TEXT).collect::<String>(), "truncated": n > MAX_TEXT }))
+}
+
+/// Fetch a public text page (the same checks as read_web): its final URL, content type and the
+/// first `max_bytes` of its body.
+pub async fn fetch_page(raw: &str, max_bytes: usize) -> Result<(String, String, String), String> {
     let mut url = url::Url::parse(raw).map_err(|_| "not a URL".to_string())?;
     for _ in 0..4 {
         check_url(&url)?;
@@ -128,16 +138,12 @@ pub async fn read_web(raw: &str) -> Result<Value, String> {
         let mut body = Vec::new();
         let mut res = res;
         while let Some(chunk) = res.chunk().await.map_err(|e| e.to_string())? {
-            if body.len() + chunk.len() > MAX_BYTES {
+            if body.len() + chunk.len() > max_bytes {
                 break;
             }
             body.extend_from_slice(&chunk);
         }
-        let body = String::from_utf8_lossy(&body).into_owned();
-        let title = TITLE.captures(&body).map(|c| c[1].trim().to_string()).unwrap_or_default();
-        let text = if kind.contains("html") { page_text(&body) } else { body };
-        let n = text.encode_utf16().count();
-        return Ok(json!({ "url": url.to_string(), "title": page_text(&title), "text": text.chars().take(MAX_TEXT).collect::<String>(), "truncated": n > MAX_TEXT }));
+        return Ok((url.to_string(), kind, String::from_utf8_lossy(&body).into_owned()));
     }
     Err("too many redirects".into())
 }

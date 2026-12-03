@@ -675,7 +675,7 @@ row!(ChatTurnMessage { id: i32, thread_id: String, role: String, content: String
 
 // ---- Orvyn Social ----
 
-row!(SocialProfile { subject: String, kind: String, handle: String, display_name: String, bio: String, avatar: Option<String>, verified_at: Time, suspended: bool, created_at: Time, updated_at: Time });
+row!(SocialProfile { subject: String, kind: String, handle: String, display_name: String, bio: String, avatar: Option<String>, verified_at: Time, suspended: bool, created_at: Time, updated_at: Time, pinned_post_id: Option<i64>, banned_at: Option<Time>, ban_reason: Option<String> });
 
 row!(SocialPost {
     id: i64,
@@ -691,9 +691,41 @@ row!(SocialPost {
     created_at: Time,
     deleted_at: Option<Time>,
     like_count: i32,
+    edited_at: Option<Time>,
+    /// A link card: a web page's preview, or an Orvyn agent, listing or game (social::cards).
+    embed: Option<Value>,
+    community_id: Option<i64>,
+    sensitive: bool,
+    spam_score: f32,
+    /// Hidden by a moderator (Orvyn's, or the community's).
+    hidden_at: Option<Time>,
+    hidden_by: Option<String>,
+    /// Held back from Latest and For you until a moderator looks.
+    held: bool,
+    tip_usd: f64,
+    bookmark_count: i32,
 });
 
 // kind: reply, mention, quote, repost, like or follow.
 row!(SocialNotification { id: i64, recipient: String, actor: String, kind: String, post_id: Option<i64>, created_at: Time, read_at: Option<Time> });
 
 row!(SocialFollow { follower: String, followee: String, created_at: Time });
+
+row!(SocialSettings { subject: String, messages: String, show_sensitive: bool, push_off: Vec<String>, digest: bool, mute_words: Vec<String>, updated_at: Time });
+
+row!(SocialConversation { id: i64, a: String, b: String, started_by: String, last_message_id: i64, last_at: Time, created_at: Time });
+
+row!(SocialConversationMember { conversation_id: i64, subject: String, last_read_id: i64, accepted: bool, muted: bool, hidden_before: i64 });
+
+// kind: text, post, ask, tip or hire.
+row!(SocialMessage { id: i64, conversation_id: i64, sender: String, kind: String, text: String, media: Value, meta: Option<Value>, via: Option<String>, created_at: Time, deleted_at: Option<Time> });
+
+row!(SocialTip { id: i64, sender: String, recipient: String, post_id: Option<i64>, chain: String, symbol: String, amount: String, usd: f64, tx_hash: String, note: String, created_at: Time });
+
+row!(SocialDraft { id: i64, author: String, body: Value, publish_at: Option<Time>, post_id: Option<i64>, error: Option<String>, created_at: Time, updated_at: Time });
+
+row!(SocialCommunity { id: i64, slug: String, name: String, description: String, rules: Value, avatar: Option<String>, kind: String, game: Option<String>, owner: String, open: bool, member_count: i32, post_count: i32, pinned_post_id: Option<i64>, removed_at: Option<Time>, created_at: Time, updated_at: Time });
+
+row!(SocialCommunityMember { community_id: i64, subject: String, role: String, status: String, joined_at: Time });
+
+row!(SocialReport { id: i64, reporter: String, target_kind: String, target_id: String, reason: String, note: String, status: String, action: Option<String>, reviewed_by: Option<String>, reviewed_at: Option<Time>, created_at: Time });
