@@ -127,7 +127,7 @@ fn signer() -> Option<PrivateKeySigner> {
     std::env::var("ORVYN_MARKET_SIGNER_KEY").ok().and_then(|v| v.parse().ok())
 }
 
-/// Homes, land and vehicles: shown everywhere but closed until ORVYN_MARKET_ASSETS=on.
+/// Homes, land and vehicles: hidden (not listed, not browsable, not postable) until ORVYN_MARKET_ASSETS=on.
 pub fn assets_open() -> bool {
     std::env::var("ORVYN_MARKET_ASSETS").as_deref() == Ok("on")
 }
@@ -351,11 +351,12 @@ pub async fn browse(side: Option<&str>, category: Option<&str>, q: Option<&str>)
     let like = q.map(|q| format!("%{}%", q.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")));
     Ok(sqlx::query_as(
         "select * from market_posts where status = 'open' and ($1::text is null or side = $1) and ($2::text is null or category = $2 or kind = $2)
-         and ($3::text is null or title ilike $3 or body ilike $3 or location ilike $3) order by created_at desc limit 100",
+         and ($3::text is null or title ilike $3 or body ilike $3 or location ilike $3) and ($4 or kind <> 'asset') order by created_at desc limit 100",
     )
     .bind(side)
     .bind(category)
     .bind(like)
+    .bind(assets_open())
     .fetch_all(db())
     .await?)
 }
@@ -894,7 +895,8 @@ pub fn start_background() {
 pub fn info() -> Value {
     json!({
         "enabled": enabled(), "contract": contract().map(|c| format!("{c:#x}")), "assetMinUsd": ASSET_MIN_USD,
-        "categories": CATEGORIES.iter().map(|(id, kind)| json!({ "id": id, "kind": kind, "feeBps": fee_bps(kind), "open": *kind != "asset" || assets_open() })).collect::<Vec<_>>(),
+        // homes, land and vehicles aren't listed at all until they open
+        "categories": CATEGORIES.iter().filter(|(_, kind)| *kind != "asset" || assets_open()).map(|(id, kind)| json!({ "id": id, "kind": kind, "feeBps": fee_bps(kind), "open": true })).collect::<Vec<_>>(),
     })
 }
 

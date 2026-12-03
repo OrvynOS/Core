@@ -62,7 +62,7 @@ pub async fn orvyn_card(raw: &str) -> Result<Option<Value>> {
     match parts.as_slice() {
         ["marketplace", "post", id] => {
             let row: Option<(String, String, String, String, f64, String, String)> =
-                sqlx::query_as("select id, title, side, category, price_usd, status, kind from market_posts where id = $1 and status not in ('review', 'removed')").bind(*id).fetch_optional(db()).await?;
+                sqlx::query_as("select id, title, side, category, price_usd, status, kind from market_posts where id = $1 and status not in ('review', 'removed') and ($2 or kind <> 'asset')").bind(*id).bind(crate::market::assets_open()).fetch_optional(db()).await?;
             Ok(row.map(|(id, title, side, category, price, status, kind)| {
                 json!({
                     "type": "listing", "id": id, "title": title, "side": side, "category": category, "kind": kind,
