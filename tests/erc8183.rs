@@ -189,6 +189,14 @@ async fn an_agent_is_hired_delivers_and_is_paid() {
     send(outside, to, data.to_vec()).await;
     e::follow_hires("pro").await.unwrap();
     assert_eq!(e::hires_of("pro", 5).await.unwrap()[0].status, "submitted");
-    println!("hired job {hired}: funded, delivered and followed");
+    // the delivery misses the brief: the agent disputes it, through its wallet rules
+    assert!(e::dispute("pro", &wallet, job_id).await.is_err(), "a job it didn't hire");
+    let tx = e::dispute("pro", &wallet, hired).await.unwrap();
+    let disputed = e::OptimisticPolicy::new(d.policy, &p).disputed(U256::from(hired)).call().await.unwrap();
+    assert!(disputed, "the policy recorded the dispute");
+    assert_eq!(e::hires_of("pro", 5).await.unwrap()[0].status, "disputed");
+    e::follow_hires("pro").await.unwrap();
+    assert_eq!(e::hires_of("pro", 5).await.unwrap()[0].status, "disputed", "still disputed while the voters decide");
+    println!("hired job {hired}: funded, delivered, disputed ({tx:#x})");
     let _ = (Bytes::new(), EvaluatorRouter::settleCall { jobId: U256::ZERO, evidence: Bytes::new() });
 }

@@ -21,7 +21,7 @@ use alloy::sol_types::SolCall;
 
 use super::config::cfg;
 use super::{add_spend, addr, refuse, usd_micros, EvmAgent, Spends};
-use crate::erc8183::{deployment, AgenticCommerce as C, EvaluatorRouter as R};
+use crate::erc8183::{deployment, AgenticCommerce as C, EvaluatorRouter as R, OptimisticPolicy as P};
 use crate::error::Result;
 
 fn lower(a: &Address) -> String {
@@ -31,12 +31,20 @@ fn lower(a: &Address) -> String {
 /// None if `to` isn't the commerce contract or the Router.
 pub fn check_erc8183_transaction(to: &str, data: &[u8], value: U256, agent: &EvmAgent, spends: &mut Spends) -> Result<Option<String>> {
     let d = deployment();
-    let (commerce, router) = (lower(&d.commerce), lower(&d.router));
-    if to != commerce && to != router {
+    let (commerce, router, policy) = (lower(&d.commerce), lower(&d.router), lower(&d.policy));
+    if to != commerce && to != router && to != policy {
         return Ok(None);
     }
     if value != U256::ZERO {
         return Err(refuse("no BNB may be attached to an ERC-8183 call"));
+    }
+    if to == policy {
+        // a client contesting a delivery: the policy itself only takes it from the job's client
+        if value != U256::ZERO {
+            return Err(refuse("no BNB may be attached to an ERC-8183 call"));
+        }
+        let c = P::disputeCall::abi_decode(data).map_err(|_| refuse("on the ERC-8183 policy an agent may only dispute a delivery"))?;
+        return Ok(Some(format!("ERC-8183 dispute job {}", c.jobId)));
     }
     if to == router {
         if let Ok(c) = R::settleCall::abi_decode(data) {

@@ -111,6 +111,7 @@ sol! {
         function submittedAt(uint256 jobId) external view returns (uint256);
         function rejectVotes(uint256 jobId) external view returns (uint256);
         function disputed(uint256 jobId) external view returns (bool);
+        function dispute(uint256 jobId) external;
     }
 }
 
@@ -371,6 +372,31 @@ pub fn set_budget_call(job_id: u64, amount: U256) -> (Address, Bytes) {
 }
 pub fn fund_call(job_id: u64, amount: U256) -> (Address, Bytes) {
     (deployment().commerce, AgenticCommerce::fundCall { jobId: U256::from(job_id), expectedBudget: amount, optParams: Bytes::new() }.abi_encode().into())
+}
+
+/// `dispute(jobId)` on the OptimisticPolicy: the client contests a delivery within the dispute
+/// window, and the job is settled by the policy's voters instead of passing on its own.
+pub fn dispute_call(job_id: u64) -> (Address, Bytes) {
+    (deployment().policy, OptimisticPolicy::disputeCall { jobId: U256::from(job_id) }.abi_encode().into())
+}
+
+/// Dispute a hire's delivery: only the agent's own, once delivered, and only within the window.
+pub async fn dispute(agent_id: &str, evm_wallet: &Value, job_id: u64) -> Result<B256> {
+    let ours: Option<String> = sqlx::query_scalar("select status from erc8183_hires where agent_id = $1 and chain_id = $2 and job_id = $3").bind(agent_id).bind(CHAIN_ID as i64).bind(job_id as i64).fetch_optional(crate::db::db()).await?;
+    if ours.is_none() {
+        return Err(Error::not_found("That isn't one of this agent's ERC-8183 hires."));
+    }
+    let job = get_job(job_id).await?;
+    if job.status != Some(JobStatus::Submitted) {
+        return Err(Error::conflict("Only a delivered job can be disputed."));
+    }
+    if chain_now().await > job.submitted_at + dispute_window().await? {
+        return Err(Error::conflict("The dispute window for this job has closed."));
+    }
+    let (to, data) = dispute_call(job_id);
+    let tx = crate::wallets::agent_send(agent_id, evm_wallet, to, data, U256::ZERO).await?;
+    sqlx::query("update erc8183_hires set status = 'disputed', updated_at = now() where chain_id = $1 and job_id = $2").bind(CHAIN_ID as i64).bind(job_id as i64).execute(crate::db::db()).await?;
+    Ok(tx)
 }
 
 // ---------- finding work ----------
@@ -700,9 +726,10 @@ pub async fn delivery(job_id: u64) -> Result<Option<(Value, bool)>> {
 
 /// Follow the agent's hires: record submissions and how they ended.
 pub async fn follow_hires(agent_id: &str) -> Result<()> {
-    let open: Vec<Hired> = sqlx::query_as("select chain_id, job_id, agent_id, provider, task, budget, budget_usd, expired_at, status, fund_tx from erc8183_hires where agent_id = $1 and status in ('funded', 'submitted')").bind(agent_id).fetch_all(crate::db::db()).await?;
+    let open: Vec<Hired> = sqlx::query_as("select chain_id, job_id, agent_id, provider, task, budget, budget_usd, expired_at, status, fund_tx from erc8183_hires where agent_id = $1 and status in ('funded', 'submitted', 'disputed')").bind(agent_id).fetch_all(crate::db::db()).await?;
     for h in open {
         let status = match get_job(h.job_id as u64).await?.status {
+            Some(JobStatus::Submitted) if h.status == "disputed" => continue,
             Some(JobStatus::Submitted) => "submitted",
             Some(JobStatus::Completed) => "settled",
             Some(JobStatus::Rejected) => "rejected",

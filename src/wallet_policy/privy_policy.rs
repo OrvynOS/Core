@@ -78,12 +78,13 @@ pub fn agent_policy_rules() -> Vec<Value> {
     // ERC-8183: BNB Chain's commerce escrow and its Router (the guard narrows the calls)
     let commerce = format!("{:#x}", crate::erc8183::deployment().commerce);
     let router = format!("{:#x}", crate::erc8183::deployment().router);
+    let policy = format!("{:#x}", crate::erc8183::deployment().policy);
     let contracts = both(
         [c.registry.as_deref(), Some(c.fourmeme_manager.as_str()), erc8004, Some(VAULT), c.orvyn_pay.as_deref(), c.orvyn_jobs.as_deref(), c.orvyn_market.as_deref(), c.shielded_pool.as_deref()]
             .into_iter()
             .chain(trade.iter().map(|t| Some(t.as_str())))
             .chain(venus.iter().map(|v| Some(*v)))
-            .chain([c.orvyn_rng.as_deref(), Some(commerce.as_str()), Some(router.as_str())]),
+            .chain([c.orvyn_rng.as_deref(), Some(commerce.as_str()), Some(router.as_str()), Some(policy.as_str())]),
     );
     let spenders = both(
         [Some(PERMIT2), Some(commerce.as_str()), c.registry.as_deref(), Some(VAULT), c.orvyn_pay.as_deref(), c.orvyn_jobs.as_deref(), c.orvyn_market.as_deref(), c.shielded_pool.as_deref()]
