@@ -61,14 +61,18 @@ pub async fn aster_public(path: &str, params: &Params) -> Result<Value> {
     parse(crate::http::client().get(url).timeout(Duration::from_secs(15)).send().await.map_err(|e| Error::internal(format!("Aster: {e}")))?).await
 }
 
-fn message_typed(chain_id: u64, msg: &str) -> TypedData {
-    serde_json::from_value(json!({
+/// The EIP-712 message Aster signs requests with, as JSON (for a person's own wallet to sign).
+pub fn message_typed_json(chain_id: u64, msg: &str) -> Value {
+    json!({
         "domain": { "name": "AsterSignTransaction", "version": "1", "chainId": chain_id, "verifyingContract": ZERO },
         "types": { "Message": [{ "name": "msg", "type": "string" }] },
         "primaryType": "Message",
         "message": { "msg": msg },
-    }))
-    .unwrap()
+    })
+}
+
+fn message_typed(chain_id: u64, msg: &str) -> TypedData {
+    serde_json::from_value(message_typed_json(chain_id, msg)).unwrap()
 }
 
 /// A request signed by the agent's Aster API wallet, for the account `user`.
@@ -96,8 +100,17 @@ pub fn checksum(a: &str) -> String {
 /// Approve `api_wallet` to trade perps for the main wallet's account (no spot, no withdrawals)
 /// until `expires_at` (ms). Signed by the main wallet.
 pub async fn aster_approve_api_wallet(main: &GuardedWallet, api_wallet: &str, expires_at: i64, name: &str) -> Result<Value> {
+    let (params, _) = aster_approval_request(&main.address(), api_wallet, expires_at, name);
+    let msg = to_query(&params);
+    let signature = main.sign_typed_data(&message_typed(ACCOUNT_CHAIN_ID, &msg)).await?;
+    aster_submit_approval(params, &signature).await
+}
+
+/// The approval of an API wallet (perps only: no spot, no withdrawals), and the EIP-712 message the
+/// account's own wallet signs for it. A person signs it in their app (Orvyn Social trading).
+pub fn aster_approval_request(user: &str, api_wallet: &str, expires_at: i64, name: &str) -> (Params, Value) {
     let params: Params = vec![
-        ("user".into(), checksum(&main.address())),
+        ("user".into(), checksum(user)),
         ("nonce".into(), aster_nonce()),
         ("agentName".into(), name.into()),
         ("agentAddress".into(), api_wallet.into()),
@@ -108,10 +121,14 @@ pub async fn aster_approve_api_wallet(main: &GuardedWallet, api_wallet: &str, ex
         ("canWithdraw".into(), "false".into()),
         ("ipWhitelist".into(), String::new()),
     ];
-    let msg = to_query(&params);
-    let signature = main.sign_typed_data(&message_typed(ACCOUNT_CHAIN_ID, &msg)).await?;
+    let typed = message_typed_json(ACCOUNT_CHAIN_ID, &to_query(&params));
+    (params, typed)
+}
+
+/// Send a signed API wallet approval to Aster.
+pub async fn aster_submit_approval(params: Params, signature: &str) -> Result<Value> {
     let mut body = params;
-    body.push(("signature".into(), signature));
+    body.push(("signature".into(), signature.to_string()));
     let res = crate::http::client()
         .post(format!("{}/fapi/v3/registerAndApproveAgent", base()))
         .header("content-type", "application/x-www-form-urlencoded")
@@ -142,9 +159,25 @@ pub async fn aster_withdraw_fee() -> Result<String> {
 /// Withdraw USDT from the Aster account to the main wallet on BNB Chain: the main wallet signs the
 /// withdrawal, the API wallet signs the request.
 pub async fn aster_withdraw_usdt(main: &GuardedWallet, api: &GuardedAsterWallet, amount: &str, fee: &str) -> Result<Value> {
+    let (user_nonce, typed) = aster_withdraw_action(&main.address(), amount, fee);
+    let typed: TypedData = serde_json::from_value(strip_domain(typed)).map_err(|e| Error::internal(format!("withdrawal message: {e}")))?;
+    let user_signature = main.sign_typed_data(&typed).await?;
+    aster_withdraw_submit(&main.address(), amount, fee, &user_nonce, &user_signature, api).await
+}
+
+fn strip_domain(mut v: Value) -> Value {
+    if let Some(t) = v["types"].as_object_mut() {
+        t.remove("EIP712Domain");
+    }
+    v
+}
+
+/// A USDT withdrawal from Aster to `destination` (the account's own wallet) on BNB Chain: its nonce,
+/// and the EIP-712 action the account's wallet signs. A person signs it in their app.
+pub fn aster_withdraw_action(destination: &str, amount: &str, fee: &str) -> (String, Value) {
     let user_nonce = (chrono::Utc::now().timestamp_millis() as u128 * 1000).to_string();
-    let destination = checksum(&main.address());
-    let typed: TypedData = serde_json::from_value(json!({
+    let destination = checksum(destination);
+    let typed = json!({
         "domain": { "name": "Aster", "version": "1", "chainId": ACCOUNT_CHAIN_ID, "verifyingContract": ZERO },
         "types": { "Action": [
             { "name": "type", "type": "string" }, { "name": "destination", "type": "address" }, { "name": "destination Chain", "type": "string" },
@@ -153,17 +186,21 @@ pub async fn aster_withdraw_usdt(main: &GuardedWallet, api: &GuardedAsterWallet,
         ] },
         "primaryType": "Action",
         "message": { "type": "Withdraw", "destination": destination, "destination Chain": "BSC", "token": "USDT", "amount": amount, "fee": fee, "nonce": user_nonce, "aster chain": "Mainnet" },
-    }))
-    .unwrap();
-    let user_signature = main.sign_typed_data(&typed).await?;
+    });
+    (user_nonce, typed)
+}
+
+/// Send a withdrawal the account's wallet signed; the API wallet signs the request around it.
+pub async fn aster_withdraw_submit(destination: &str, amount: &str, fee: &str, user_nonce: &str, user_signature: &str, api: &GuardedAsterWallet) -> Result<Value> {
+    let destination = checksum(destination);
     let params: Params = vec![
         ("chainId".into(), "56".into()),
         ("asset".into(), "USDT".into()),
         ("amount".into(), amount.into()),
         ("fee".into(), fee.into()),
         ("receiver".into(), destination.clone()),
-        ("userNonce".into(), user_nonce),
-        ("userSignature".into(), user_signature),
+        ("userNonce".into(), user_nonce.to_string()),
+        ("userSignature".into(), user_signature.to_string()),
     ];
     aster_signed(reqwest::Method::POST, "/fapi/v3/aster/user-withdraw", params, &destination, api).await
 }

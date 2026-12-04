@@ -704,10 +704,12 @@ row!(SocialPost {
     held: bool,
     tip_usd: f64,
     bookmark_count: i32,
+    /// A trade the author shared: their Aster position, shown live with Copy (trading).
+    trade: Option<Value>,
 });
 
 // kind: reply, mention, quote, repost, like or follow.
-row!(SocialNotification { id: i64, recipient: String, actor: String, kind: String, post_id: Option<i64>, created_at: Time, read_at: Option<Time> });
+row!(SocialNotification { id: i64, recipient: String, actor: String, kind: String, post_id: Option<i64>, created_at: Time, read_at: Option<Time>, detail: Option<Value> });
 
 row!(SocialFollow { follower: String, followee: String, created_at: Time });
 

@@ -65,6 +65,19 @@ pub enum Role {
 /// The agent as the rules see it, for a request from `address`. A main wallet can exist before its
 /// agent row (during creation).
 async fn agent_of(agent_id: &str, address: &str, role: Role) -> Result<EvmAgent> {
+    // A person (Orvyn Social trading): only their Aster API wallet signs here, never their own wallet.
+    if let Some(person) = agent_id.strip_prefix("user:") {
+        let address = address.to_lowercase();
+        if role != Role::Aster {
+            return Err(refuse("a person's own wallet never signs through Orvyn"));
+        }
+        let signer: Option<String> = sqlx::query_scalar("select lower(api_wallet->>'address') from trading_accounts where subject = $1").bind(agent_id).fetch_optional(db()).await?.flatten();
+        if signer.as_deref() != Some(address.as_str()) {
+            return Err(refuse("this isn't the person's Aster API wallet"));
+        }
+        let person = person.to_lowercase();
+        return Ok(EvmAgent { agent_id: agent_id.into(), address: person.clone(), owner: person, aster_signer: Some(address) });
+    }
     let row: Option<(String, Option<String>, String)> =
         sqlx::query_as("select owner_account_id, held_reason, evm_address from agents where id = $1").bind(agent_id).fetch_optional(db()).await?;
     if let Some((_, Some(reason), _)) = &row {
@@ -113,10 +126,14 @@ where
 {
     let mut summary: Option<String> = None;
     let checked = async {
-        rate_limit(agent_id)?;
         let agent = agent_of(agent_id, address, role).await?;
         let result = check(agent).await?;
         summary = Some(result.summary.clone());
+        // The rate limit brakes what acts (orders, transfers, approvals); Aster reads and cancels
+        // don't count (copy trading reads a trader's account each time it moves).
+        if !result.summary.starts_with("read") {
+            rate_limit(agent_id)?;
+        }
         reserve_spends(agent_id, &result.spends).await?;
         if let Some(nonce) = &result.grant_nonce {
             let used = sqlx::query("insert into wallet_grants_used (nonce, agent_id) values ($1, $2) on conflict do nothing").bind(nonce).bind(agent_id).execute(db()).await?;

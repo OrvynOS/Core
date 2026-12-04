@@ -27,6 +27,9 @@ async-trait = "0.1"
 jsonwebtoken = { version = "10", default-features = false, features = ["rust_crypto", "use_pem"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream", "multipart"] }
 futures-util = "0.3"
+# Aster user data streams (social trading: a copied trader's fills, as they happen)
+tokio-tungstenite = { version = "0.26", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 alloy = { version = "2", default-features = false, features = ["std", "providers", "provider-http", "reqwest-rustls-tls", "sol-types", "contract", "rpc-types", "network", "consensus", "eips", "signers", "signer-local", "dyn-abi", "eip712"] }
 p256 = { version = "0.13", features = ["ecdsa", "pkcs8", "pem"] }
 rsa = { version = "0.9", features = ["sha2"] }

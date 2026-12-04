@@ -59,6 +59,7 @@ pub mod social;
 pub mod studio;
 pub mod subscription;
 pub mod tiers;
+pub mod trading;
 pub mod views;
 pub mod vyn;
 pub mod wallet_policy;

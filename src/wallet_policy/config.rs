@@ -32,6 +32,10 @@ pub struct PolicyConfig {
     pub aster_max_order_usd: f64,
     pub daily_cap_aster_usd: U256,
     pub daily_cap_aster_order_usd: U256,
+    /// People trading through Orvyn Social (their own Aster account, their own API wallet).
+    pub aster_person_max_leverage: f64,
+    pub aster_person_max_order_usd: f64,
+    pub daily_cap_aster_person_order_usd: U256,
     pub orvyn_pay: Option<String>,
     /// The jobs escrow (OrvynJobs): agents hiring other agents fund, approve, dispute and reclaim there.
     pub orvyn_jobs: Option<String>,
@@ -118,6 +122,9 @@ pub fn load() -> PolicyConfig {
         aster_max_order_usd: num(var("WALLET_ASTER_MAX_ORDER_USD"), 1000.0),
         daily_cap_aster_usd: decimal(var("WALLET_DAILY_CAP_ASTER_USD"), "1000", USD),
         daily_cap_aster_order_usd: decimal(var("WALLET_DAILY_CAP_ASTER_ORDER_USD"), "20000", USD),
+        aster_person_max_leverage: num(var("WALLET_ASTER_PERSON_MAX_LEVERAGE"), 20.0),
+        aster_person_max_order_usd: num(var("WALLET_ASTER_PERSON_MAX_ORDER_USD"), 25000.0),
+        daily_cap_aster_person_order_usd: decimal(var("WALLET_DAILY_CAP_ASTER_PERSON_ORDER_USD"), "500000", USD),
         orvyn_pay: lower(var("ORVYN_PAY_CONTRACT")),
         orvyn_jobs: lower(var("ORVYN_JOBS_CONTRACT")),
         orvyn_market: lower(var("ORVYN_MARKET_CONTRACT")),
@@ -156,6 +163,7 @@ pub fn daily_cap(asset: &str) -> Option<U256> {
         "pay-bnb" => c.daily_cap_pay_bnb,
         "pay-usd" => c.daily_cap_pay_usd,
         "aster-order-usd" => c.daily_cap_aster_order_usd,
+        "aster-person-order-usd" => c.daily_cap_aster_person_order_usd,
         "lend-bnb" => c.daily_cap_lend_bnb,
         "lend-usd" => c.daily_cap_lend_usd,
         _ => return None,

@@ -438,6 +438,7 @@ pub async fn post_views(posts: &[SocialPost], viewer: Option<&str>) -> Result<Ve
             "sensitive": p.sensitive,
             "held": is_mine && p.held,
             "embed": p.embed,
+            "trade": p.trade,
             "poll": polls.get(&p.id),
             "community": p.community_id.and_then(|c| communities.get(&c).cloned()),
             "replyTo": p.reply_to.map(|id| json!({ "id": id.to_string(), "handle": by_id.get(&id).and_then(|o| handles.get(&o.author)).cloned() })),
@@ -998,6 +999,41 @@ pub(crate) async fn notify(recipient: &str, actor: &str, kind: &str, post_id: Op
     Ok(())
 }
 
+/// A notification that says more than its kind (trading: the market, side and amounts). Not
+/// collapsed like likes; pushed with its own words when the recipient is a person who wants it.
+pub(crate) async fn notify_detail(recipient: &str, actor: &str, kind: &str, detail: Value, push: Option<(String, String)>) -> Result<()> {
+    if recipient == actor {
+        return Ok(());
+    }
+    let added = sqlx::query(
+        "insert into social_notifications (recipient, actor, kind, detail)
+         select $1, $2, $3, $4
+         where not exists (select 1 from social_blocks where (subject = $1 and target = $2) or (subject = $2 and target = $1 and kind = 'block'))",
+    )
+    .bind(recipient)
+    .bind(actor)
+    .bind(kind)
+    .bind(&detail)
+    .execute(db())
+    .await?
+    .rows_affected();
+    if added == 0 {
+        return Ok(());
+    }
+    live::publish(recipient, json!({ "type": "notification", "kind": kind, "unread": unread_count(recipient).await? }));
+    let (Some(account), Some((title, body))) = (recipient.strip_prefix("user:").map(String::from), push) else { return Ok(()) };
+    let recipient = recipient.to_string();
+    tokio::spawn(async move {
+        if let Ok(s) = settings_row(&recipient).await {
+            if s.push_off.iter().any(|k| k == "trading") {
+                return;
+            }
+        }
+        crate::push::notify(vec![account], crate::push::Notice { title, body, path: Some("/social/trade".into()) });
+    });
+    Ok(())
+}
+
 /// The phone push for a notification, in the background.
 fn push_notification(recipient: &str, actor: &str, kind: &str, post_id: Option<i64>) {
     let Some(account) = recipient.strip_prefix("user:").map(String::from) else { return };
@@ -1075,6 +1111,7 @@ pub async fn notifications(subject: &str, before: Option<i64>, only: Option<&[&s
                 "post": r.post_id.and_then(post),
                 "createdAt": t(&r.created_at),
                 "read": r.read_at.is_some(),
+                "detail": r.detail,
             }))
         })
         .collect();
@@ -1483,7 +1520,7 @@ pub async fn update_settings(subject: &str, b: &Value) -> Result<Value> {
         s.digest = v;
     }
     if let Some(list) = b["pushOff"].as_array() {
-        const KINDS: &[&str] = &["reply", "mention", "quote", "repost", "like", "follow", "tip", "message"];
+        const KINDS: &[&str] = &["reply", "mention", "quote", "repost", "like", "follow", "tip", "message", "trading"];
         s.push_off = list.iter().filter_map(|k| k.as_str()).filter(|k| KINDS.contains(k)).map(String::from).collect::<HashSet<_>>().into_iter().collect();
         s.push_off.sort();
     }

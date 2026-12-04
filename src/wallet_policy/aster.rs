@@ -191,8 +191,14 @@ pub async fn check_aster_signer_typed_data(typed: &TypedData, agent: &EvmAgent, 
         }
         return Ok(Checked::new(format!("Aster withdrawal request of {} USDT to the agent", get(&p, "amount").unwrap_or("null")), spends));
     }
+    // People (Orvyn Social) may trade any live Aster perpetual, within their own ceilings; agents
+    // only the configured markets.
+    let person = agent.agent_id.starts_with("user:");
+    let (max_leverage, max_order_usd, order_asset) =
+        if person { (c.aster_person_max_leverage, c.aster_person_max_order_usd, "aster-person-order-usd") } else { (c.aster_max_leverage, c.aster_max_order_usd, "aster-order-usd") };
     if let Some(s) = &symbol {
-        if !c.aster_symbols.contains(s) {
+        let allowed = if person { crate::aster::aster_symbols().await.ok().and_then(|m| m.get(s).map(|i| i.status == "TRADING")).unwrap_or(false) } else { c.aster_symbols.contains(s) };
+        if !allowed {
             return Err(refuse(format!("{s} isn't an allowed Aster market")));
         }
     }
@@ -202,8 +208,8 @@ pub async fn check_aster_signer_typed_data(typed: &TypedData, agent: &EvmAgent, 
             return Err(refuse("unexpected leverage request"));
         };
         let leverage = js_num(get(&p, "leverage"));
-        if leverage.fract() != 0.0 || !leverage.is_finite() || leverage < 1.0 || leverage > c.aster_max_leverage {
-            return Err(refuse(format!("leverage may be at most {}x", crate::auth::js_number(c.aster_max_leverage))));
+        if leverage.fract() != 0.0 || !leverage.is_finite() || leverage < 1.0 || leverage > max_leverage {
+            return Err(refuse(format!("leverage may be at most {}x", crate::auth::js_number(max_leverage))));
         }
         return Ok(Checked::new(format!("set {symbol} leverage to {}x", crate::auth::js_number(leverage)), spends));
     }
@@ -240,10 +246,10 @@ pub async fn check_aster_signer_typed_data(typed: &TypedData, agent: &EvmAgent, 
             return Err(refuse("no price for the order"));
         }
         let usd = quantity * price.max(mark);
-        if usd > c.aster_max_order_usd {
-            return Err(refuse(format!("Aster orders may be at most ${} (this one is ${usd:.2})", crate::auth::js_number(c.aster_max_order_usd))));
+        if usd > max_order_usd {
+            return Err(refuse(format!("Aster orders may be at most ${} (this one is ${usd:.2})", crate::auth::js_number(max_order_usd))));
         }
-        add_spend(&mut spends, "aster-order-usd", U256::from((usd * 1e6).ceil() as u128));
+        add_spend(&mut spends, order_asset, U256::from((usd * 1e6).ceil() as u128));
         return Ok(Checked::new(format!("{kind} {side} {} {symbol} (~${usd:.2})", crate::auth::js_number(quantity)), spends));
     }
     // Cancels and reads: symbol, order ids, nothing else.

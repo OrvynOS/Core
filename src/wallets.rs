@@ -315,6 +315,21 @@ pub async fn create_aster_signer_wallet(agent_id: &str) -> Result<WalletMetadata
     create_privy_wallet(e.privy_aster_policy_id.as_deref(), format!("Orvyn Aster {agent_id}"), format!("orvyn-aster-{agent_id}")).await
 }
 
+/// A person's Aster API wallet (Orvyn Social trading): a Privy wallet under the same Aster policy
+/// as agents' ones. It only trades perps for the person's own account once they approve it; it
+/// can't withdraw or move money (Aster's approval and Orvyn's wallet policy both say so).
+pub async fn create_person_aster_wallet(address: &str) -> Result<WalletMetadata> {
+    let e = env();
+    if e.hosting_mode == HostingMode::SelfHosted {
+        return Err(Error::unavailable("Social trading runs on Orvyn's hosted network"));
+    }
+    if !e.privy_allow_app_owned_wallets && e.privy_aster_policy_id.is_none() {
+        return Err(Error::unavailable("Set PRIVY_ASTER_POLICY_ID (create it with `orvyn-admin privy-policy`)"));
+    }
+    let a = address.to_lowercase();
+    create_privy_wallet(e.privy_aster_policy_id.as_deref(), format!("Orvyn Aster person {a}"), format!("orvyn-aster-u-{a}")).await
+}
+
 // ---- Sending from an agent's wallet ----
 
 /// Fill in nonce, gas and fees for a call from `from` on BNB Chain.

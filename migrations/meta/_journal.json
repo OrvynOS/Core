@@ -232,6 +232,13 @@
       "when": 1796320000000,
       "tag": "0032_social_plus",
       "breakpoints": true
+    },
+    {
+      "idx": 33,
+      "version": "7",
+      "when": 1796330000000,
+      "tag": "0033_social_trading",
+      "breakpoints": true
     }
   ]
 }
