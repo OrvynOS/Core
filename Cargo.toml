@@ -27,6 +27,9 @@ async-trait = "0.1"
 jsonwebtoken = { version = "10", default-features = false, features = ["rust_crypto", "use_pem"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream", "multipart"] }
 futures-util = "0.3"
+# Where trading isn't offered: DB-IP's country database (trading/geo.rs)
+maxminddb = "0.24"
+flate2 = "1"
 # Aster user data streams (social trading: a copied trader's fills, as they happen)
 tokio-tungstenite = { version = "0.26", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }

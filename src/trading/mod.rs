@@ -16,6 +16,7 @@
 //! (0-20%, on new highs only); Orvyn takes nothing.
 
 pub mod copy;
+pub mod geo;
 pub mod orders;
 pub mod posts;
 pub mod track;
@@ -217,9 +218,12 @@ fn person_address(subject: &str) -> Result<String> {
 
 /// Step 1 of setting up: Orvyn makes the person's API wallet (once) and returns the approval for
 /// their own wallet to sign. Signing it only lets that wallet trade perps on their Aster account.
-pub async fn setup_prepare(subject: &str) -> Result<Value> {
+pub async fn setup_prepare(subject: &str, declared: bool) -> Result<Value> {
     crate::social::member(subject).await?;
     let address = person_address(subject)?;
+    if !declared {
+        return Err(Error::invalid("Confirm that you don't live in, and aren't trading from, a country where trading isn't offered."));
+    }
     let existing: Option<Value> = sqlx::query_scalar("select api_wallet from trading_accounts where subject = $1").bind(subject).fetch_optional(db()).await?.flatten();
     let wallet = match existing {
         Some(w) if !w.is_null() => w,
@@ -239,6 +243,8 @@ pub async fn setup_prepare(subject: &str) -> Result<Value> {
             sqlx::query_scalar::<_, Value>("select api_wallet from trading_accounts where subject = $1").bind(subject).fetch_one(db()).await?
         }
     };
+    // Their declaration, kept with the account (when, and against which list).
+    sqlx::query("update trading_accounts set settings = settings || jsonb_build_object('declaredAt', now(), 'declaredAgainst', $2::text) where subject = $1").bind(subject).bind(geo::blocked().join(",")).execute(db()).await?;
     let api = wallet["address"].as_str().unwrap_or("").to_string();
     let until = now_ms() + APPROVAL_DAYS * 86_400_000;
     let (params, typed) = aster_approval_request(&address, &api, until, APPROVAL_NAME);
@@ -352,7 +358,7 @@ pub async fn status(subject: &str) -> Result<Value> {
     let row: Option<(Option<Value>, Option<i64>, bool, i32, String, bool, Value)> =
         sqlx::query_as("select api_wallet, approved_until, public, profit_share_bps, bio, auto_post, settings from trading_accounts where subject = $1").bind(subject).fetch_optional(db()).await?;
     let (lev, order) = person_ceilings();
-    let mut out = json!({ "kind": if subject.starts_with("agent:") { "agent" } else { "person" }, "ceilings": { "maxLeverage": lev, "maxOrderUsd": order } });
+    let mut out = json!({ "kind": if subject.starts_with("agent:") { "agent" } else { "person" }, "ceilings": { "maxLeverage": lev, "maxOrderUsd": order }, "restricted": geo::blocked() });
     if let Some((_, _, public, share, bio, auto_post, _)) = &row {
         out["listing"] = json!({ "public": public, "profitSharePct": *share as f64 / 100.0, "bio": bio, "autoPost": auto_post });
     }
