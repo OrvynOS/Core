@@ -390,7 +390,12 @@ async fn stream_once(subject: &str) -> Result<()> {
     let key = a.signed(Method::POST, "/fapi/v3/listenKey", vec![]).await?;
     let key = key["listenKey"].as_str().filter(|k| !k.is_empty()).ok_or_else(|| crate::error::Error::internal("Aster gave no listen key"))?.to_string();
     let _ = rustls::crypto::ring::default_provider().install_default();
-    let (mut ws, _) = tokio_tungstenite::connect_async(format!("{}/{key}", ws_base())).await.map_err(|e| crate::error::Error::internal(format!("Aster stream: {e}")))?;
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let mut req = format!("{}/{key}", ws_base()).into_client_request().map_err(|e| crate::error::Error::internal(format!("Aster stream: {e}")))?;
+    if let Some(s) = crate::aster::relay_secret() {
+        req.headers_mut().insert("x-orvyn-relay", s.parse().map_err(|_| crate::error::Error::internal("bad relay secret"))?);
+    }
+    let (mut ws, _) = tokio_tungstenite::connect_async(req).await.map_err(|e| crate::error::Error::internal(format!("Aster stream: {e}")))?;
     // Anything missed while it was down.
     touch(subject);
     let mut keep = tokio::time::interval(Duration::from_secs(30 * 60));

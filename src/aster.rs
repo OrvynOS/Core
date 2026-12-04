@@ -22,6 +22,19 @@ fn base() -> String {
     env().aster_api_url.trim_end_matches('/').to_string()
 }
 
+/// Requests go through Orvyn's Aster relay (in a region Aster serves) when ASTER_RELAY_SECRET is
+/// set: it's sent with each one. Self-hosted agents call Aster directly.
+pub fn relay_secret() -> Option<String> {
+    std::env::var("ASTER_RELAY_SECRET").ok().filter(|s| !s.is_empty())
+}
+
+fn via_relay(req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+    match relay_secret() {
+        Some(s) => req.header("x-orvyn-relay", s),
+        None => req,
+    }
+}
+
 static LAST_NONCE: Mutex<u128> = Mutex::new(0);
 
 /// Microseconds, strictly increasing within this process (Aster rejects reused nonces).
@@ -58,7 +71,7 @@ async fn parse(res: reqwest::Response) -> Result<Value> {
 pub async fn aster_public(path: &str, params: &Params) -> Result<Value> {
     let q = to_query(params);
     let url = if q.is_empty() { format!("{}{path}", base()) } else { format!("{}{path}?{q}", base()) };
-    parse(crate::http::client().get(url).timeout(Duration::from_secs(15)).send().await.map_err(|e| Error::internal(format!("Aster: {e}")))?).await
+    parse(via_relay(crate::http::client().get(url)).timeout(Duration::from_secs(15)).send().await.map_err(|e| Error::internal(format!("Aster: {e}")))?).await
 }
 
 /// The EIP-712 message Aster signs requests with, as JSON (for a person's own wallet to sign).
@@ -83,8 +96,7 @@ pub async fn aster_signed(method: reqwest::Method, path: &str, params: Params, u
     p.push(("signer".into(), checksum(&signer.address())));
     let msg = to_query(&p);
     let signature = signer.sign_typed_data(&message_typed(SIGNING_CHAIN_ID, &msg)).await?;
-    let res = crate::http::client()
-        .request(method, format!("{}{path}?{msg}&signature={signature}", base()))
+    let res = via_relay(crate::http::client().request(method, format!("{}{path}?{msg}&signature={signature}", base())))
         .header("content-type", "application/x-www-form-urlencoded")
         .timeout(Duration::from_secs(15))
         .send()
@@ -129,8 +141,7 @@ pub fn aster_approval_request(user: &str, api_wallet: &str, expires_at: i64, nam
 pub async fn aster_submit_approval(params: Params, signature: &str) -> Result<Value> {
     let mut body = params;
     body.push(("signature".into(), signature.to_string()));
-    let res = crate::http::client()
-        .post(format!("{}/fapi/v3/registerAndApproveAgent", base()))
+    let res = via_relay(crate::http::client().post(format!("{}/fapi/v3/registerAndApproveAgent", base())))
         .header("content-type", "application/x-www-form-urlencoded")
         .body(to_query(&body))
         .timeout(Duration::from_secs(15))
@@ -142,8 +153,9 @@ pub async fn aster_submit_approval(params: Params, signature: &str) -> Result<Va
 
 /// Aster's withdrawal fee for USDT to BNB Chain, in USDT.
 pub async fn aster_withdraw_fee() -> Result<String> {
-    let res = crate::http::client()
-        .get("https://www.asterdex.com/bapi/futures/v1/public/future/aster/estimate-withdraw-fee?chainId=56&network=EVM&currency=USDT&accountType=spot")
+    let path = "/bapi/futures/v1/public/future/aster/estimate-withdraw-fee?chainId=56&network=EVM&currency=USDT&accountType=spot";
+    let url = if relay_secret().is_some() { format!("{}{path}", base()) } else { format!("https://www.asterdex.com{path}") };
+    let res = via_relay(crate::http::client().get(url))
         .timeout(Duration::from_secs(15))
         .send()
         .await
