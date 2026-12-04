@@ -206,7 +206,18 @@ impl Account {
     /// A signed Aster request for this account.
     pub async fn signed(&self, method: reqwest::Method, path: &str, params: Params) -> Result<Value> {
         let s = self.signer().await?;
-        aster_signed(method, path, params, &self.address, &s).await
+        let read = method == reqwest::Method::GET;
+        match aster_signed(method, path, params, &self.address, &s).await {
+            // Aster has no account until the first deposit: reads are empty, orders wait for money.
+            Err(e) if e.message.contains("only be used after deposit") => {
+                if read {
+                    Ok(json!([]))
+                } else {
+                    Err(Error::invalid("Deposit USDT into your Aster account first (in the Orvyn app: Finance, then Trading)."))
+                }
+            }
+            r => r,
+        }
     }
 }
 
