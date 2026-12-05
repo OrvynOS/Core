@@ -181,26 +181,6 @@ async fn exec(instance: &str, before: Option<&str>, args: &[&str], timeout: Dura
     Ok((after, answer))
 }
 
-/// A sign-in for one short task (`agent_id_signin`): its session is only ever here, in memory.
-pub(crate) struct Visit {
-    instance: String,
-    session: Option<String>,
-}
-
-impl Visit {
-    pub(crate) fn new() -> Self {
-        Self { instance: hex::encode(rand::random::<[u8; 32]>()), session: None }
-    }
-    pub(crate) async fn run(&mut self, args: &[&str], timeout: Duration) -> Result<Answer> {
-        let (after, answer) = exec(&self.instance, self.session.as_deref(), args, timeout).await?;
-        self.session = after;
-        answer
-    }
-    pub(crate) fn signed_out(&self) -> bool {
-        self.session.is_none()
-    }
-}
-
 fn create_private_dir(path: &std::path::Path) -> Result<()> {
     #[cfg(unix)]
     {

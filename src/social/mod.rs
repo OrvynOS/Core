@@ -203,7 +203,7 @@ pub async fn claim(subject: &str, name: &str) -> Result<SocialProfile> {
         n => crate::agentid::any_label(n).ok_or_else(|| Error::invalid("Enter an Agent ID like alice.ai or an ENS name like alice.eth."))?,
     };
     if linked.as_ref() != Some(&label) {
-        crate::agentid::link_person(account, &label, None).await?;
+        crate::agentid::link_person(account, &label, None, None).await?;
     }
     free_handle(&label, subject).await?;
     let taken: Option<String> = sqlx::query_scalar("select subject from social_profiles where handle = $1 and subject <> $2").bind(&label).bind(subject).fetch_optional(db()).await?;

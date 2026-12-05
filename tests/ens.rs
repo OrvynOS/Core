@@ -133,7 +133,7 @@ async fn message(who: &str, name: &str) -> String {
 
 async fn link(who: &str, name: &str, key: &PrivateKeySigner) -> orvyn_core::error::Result<agentid::Link> {
     let m = message(who, name).await;
-    agentid::link_person(who, name, Some((&m, &sign(key, &m)))).await
+    agentid::link_person(who, name, Some((&m, &sign(key, &m))), None).await
 }
 
 async fn linked(who: &str) -> Option<String> {
@@ -188,20 +188,20 @@ async fn ens_names_as_orvyn_ids() {
     // ---------- linking ----------
     let m = message(&ann, " Alice.ETH ").await;
     assert!(m.contains("ENS name: alice.eth") && m.contains(&format!("Held by: {wallet}")) && m.contains(&format!("Orvyn account: {ann}")), "{m}");
-    assert!(agentid::link_person(&ann, "alice.eth", None).await.is_err(), "no signature");
-    assert_eq!(agentid::link_person(&ann, "alice.eth", Some((&m, &sign(&other, &m)))).await.unwrap_err().status(), 403, "another wallet's");
-    assert!(agentid::link_person(&bob, "alice.eth", Some((&m, &sign(&key, &m)))).await.is_err(), "it names Ann's account");
+    assert!(agentid::link_person(&ann, "alice.eth", None, None).await.is_err(), "no signature");
+    assert_eq!(agentid::link_person(&ann, "alice.eth", Some((&m, &sign(&other, &m))), None).await.unwrap_err().status(), 403, "another wallet's");
+    assert!(agentid::link_person(&bob, "alice.eth", Some((&m, &sign(&key, &m))), None).await.is_err(), "it names Ann's account");
     set("second", v2(&wallet));
-    assert!(agentid::link_person(&ann, "second.eth", Some((&m, &sign(&key, &m)))).await.is_err(), "it's for alice.eth");
-    let l = agentid::link_person(&ann, "alice.eth", Some((&m, &sign(&key, &m)))).await.unwrap();
+    assert!(agentid::link_person(&ann, "second.eth", Some((&m, &sign(&key, &m))), None).await.is_err(), "it's for alice.eth");
+    let l = agentid::link_person(&ann, "alice.eth", Some((&m, &sign(&key, &m))), None).await.unwrap();
     assert_eq!((l.label.as_str(), agentid::full_name(&l.label).as_str()), ("alice.eth", "alice.eth"));
-    assert!(agentid::link_person(&ann, "alice.eth", Some((&m, &sign(&key, &m)))).await.unwrap_err().message.contains("already used"));
+    assert!(agentid::link_person(&ann, "alice.eth", Some((&m, &sign(&key, &m))), None).await.unwrap_err().message.contains("already used"));
     assert!(link(&bob, "alice.eth", &key).await.unwrap_err().message.contains("already linked to another account"));
 
     // being signed in with that address isn't enough: a contract wallet can have someone else on Ethereum
     let safe = person(0x5afe);
     set("shared", v2(&safe));
-    assert!(agentid::link_person(&safe, "shared.eth", None).await.is_err());
+    assert!(agentid::link_person(&safe, "shared.eth", None, None).await.is_err());
     BSC_ACCEPTS.store(true, Ordering::SeqCst);
     assert_eq!(link(&safe, "shared.eth", &other).await.unwrap_err().status(), 403, "its BNB Chain signers don't count");
     ETH_ACCEPTS.store(true, Ordering::SeqCst);
@@ -218,7 +218,7 @@ async fn ens_names_as_orvyn_ids() {
 
     // ---------- alice.ai isn't alice.eth ----------
     AGENT_IDS.lock().unwrap().insert(format!("{:064x}", agentid::agent_id_token_id("alice")), bob.clone());
-    agentid::link_person(&bob, "alice.ai", None).await.unwrap();
+    agentid::link_person(&bob, "alice.ai", None, None).await.unwrap();
     assert_eq!((linked(&ann).await.as_deref(), linked(&bob).await.as_deref()), (Some("alice.eth"), Some("alice")));
     let mut names = agentid::names_of(&[ann.clone(), bob.clone()]).await.unwrap();
     names.sort();

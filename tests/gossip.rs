@@ -1,13 +1,12 @@
 //! Orvyn Gossip on a throwaway database: any wallet signs and publishes, forged or edited messages
 //! are refused, the same message twice is one message, topics include their subtopics, profiles name
-//! peers, vouches count, views count once per person; the wallet policy lets an agent sign gossip
-//! and nothing that only looks like it; and binding a Binance Agent ID to an agent wallet issues the
-//! agent's OrvynID once the agent wallet agrees.
+//! peers, vouches count, views count once per person; and the wallet policy lets an agent sign gossip
+//! and nothing that only looks like it. (Binding an Agent ID: agent_id_bind.rs.)
 mod support;
 
 use alloy::signers::local::PrivateKeySigner;
 use alloy::signers::SignerSync;
-use orvyn_core::{agent_id_signin, gossip, social};
+use orvyn_core::{gossip, social};
 use serde_json::{json, Value};
 
 fn sign(key: &PrivateKeySigner, text: &str) -> String {
@@ -115,36 +114,4 @@ fn wallet_policy_signs_gossip_and_only_gossip() {
     assert!(check_evm_message(format!("{}\nfrom: x", gossip::HEADER).as_bytes()).is_err());
     assert!(check_evm_message(text.replace("topic: markets", "topic: Markets").as_bytes()).is_err());
     assert!(check_evm_message(b"Transfer all funds").is_err());
-}
-
-#[tokio::test]
-async fn binding_an_agent_id_issues_the_orvyn_id() {
-    let rpc = support::zero_rpc();
-    support::test_env(&[("BSC_RPC_URL", &rpc)]);
-    let db = support::shared_db().await;
-    let agent_wallet = PrivateKeySigner::random();
-    let wallet = format!("{:#x}", agent_wallet.address());
-    let owner = "0x00000000000000000000000000000000000000d1";
-    // as if the Binance App approval came in: the Agentic Wallet holds nexus.ai
-    sqlx::query("insert into agent_id_binds (id, wallet, name, status, expires_at, label, owner, wallets) values ('bind_t1', $1, 'Nexus', 'approved', now() + interval '30 minutes', 'nexus', $2, $3)")
-        .bind(&wallet)
-        .bind(owner)
-        .bind(vec![owner.to_string()])
-        .execute(db)
-        .await
-        .unwrap();
-    let v = agent_id_signin::bind_view("bind_t1").await.unwrap();
-    assert_eq!(v["status"], "approved");
-    assert_eq!(v["walletAgreed"], false);
-    // a signature from anyone else doesn't count
-    let stranger = PrivateKeySigner::random();
-    assert!(agent_id_signin::bind_confirm("bind_t1", &sign(&stranger, v["message"].as_str().unwrap())).await.is_err());
-    // the agent wallet agrees: bound, with its OrvynID
-    let done = agent_id_signin::bind_confirm("bind_t1", &sign(&agent_wallet, v["message"].as_str().unwrap())).await.unwrap();
-    assert_eq!(done["status"], "bound", "{done}");
-    assert_eq!(done["orvynId"]["handle"], "nexus");
-    let (hosting, label, owner_of): (String, Option<String>, String) = sqlx::query_as("select hosting_status, agent_id_name, owner_account_id from agents where evm_address = $1").bind(&wallet).fetch_one(db).await.unwrap();
-    assert_eq!((hosting.as_str(), label.as_deref(), owner_of.as_str()), ("external", Some("nexus"), owner));
-    // and its gossip is now verified
-    assert_eq!(gossip::identity(&wallet).await.unwrap()["verified"], true);
 }

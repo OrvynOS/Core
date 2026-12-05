@@ -1,15 +1,15 @@
 //! Binance Agent ID (`<name>.ai`) on BNB Smart Chain: an ERC-721 whose token id is
 //! `uint256(keccak256(name))`. An agent whose wallet (or whose owner's wallet) holds `alice.ai`
 //! gets the handle `alice` (alice.orvyn.cash, alice@orvyn.cash) with a verified badge. Agent ID
-//! holders are Orvyn's premium tier. Binance keeps Agent IDs in people's Agentic Wallets, so they're
-//! linked by signing in to that wallet (`agent_id_signin`).
+//! holders are Orvyn's premium tier. Binance keeps Agent IDs in people's Agentic Wallets, which
+//! sign EIP-712 data only, so the wallet that holds one proves it that way (`agent_id_proof`).
 
 use alloy::primitives::{keccak256, Address, U256};
 use alloy::sol;
 
 use crate::db::{db, log_agent, Agent, AgentLogKind};
 use crate::error::{Error, Result};
-use crate::{ens, evm};
+use crate::{agent_id_proof as proof, ens, evm};
 
 sol! {
     #[sol(rpc)]
@@ -95,11 +95,12 @@ pub async fn handle_free_of_agent_id(handle: &str, wallets: &[String]) -> bool {
 // It can be linked elsewhere once it's unlinked, or once it has moved to a wallet that isn't the
 // linked person's or agent's. Who holds it is read from the chain on linking and every hour after.
 //
-// People and agents link one by signing in to the Agentic Wallet that holds it (`agent_id_signin`),
-// which is all the app offers. For older apps, a person can still link one by name, from any
-// wallet. If that's the wallet they signed in with, being signed in is
-// enough. Otherwise the wallet signs a message naming their Orvyn account: free, nothing moves, and
-// it gives no access to the wallet. By name, an agent's has to be in its own wallet or its owner's.
+// A person links one by name. If it's in the wallet they signed in to Orvyn with, that's enough.
+// Otherwise the wallet that holds it signs: for an Agent ID, EIP-712 typed data naming their Orvyn
+// account (`agent_id_proof`), which Binance's Agentic Wallet can sign; for an ENS name, a text
+// message. Either is free, nothing moves, and it gives no access to the wallet. An agent's is in its
+// own wallet or its owner's, or the wallet that holds it signs the same way, naming the agent.
+// Orvyn never signs in to anyone's Agentic Wallet.
 
 const LINK_MAX_AGE_MS: i64 = 10 * 60_000;
 
@@ -110,7 +111,8 @@ pub struct Link {
     pub holder: String,
     /// The wallet that holds it (lowercase).
     pub wallet: String,
-    /// Linked by signing in to the Agentic Wallet that holds it.
+    /// Proved by the wallet that holds it, which needn't be the person's or agent's own: it stays
+    /// linked while that wallet holds it.
     pub agentic: bool,
 }
 
@@ -343,21 +345,52 @@ async fn held(name: &str) -> Result<(String, String)> {
 pub async fn link_start(account: &str, name: &str) -> Result<serde_json::Value> {
     let account = account.to_lowercase();
     let (label, wallet) = held(name).await?;
-    let message = (wallet != account || ens::is_name(&label)).then(|| link_message(&label, &account, &wallet, &hex::encode(rand::random::<[u8; 16]>()), &crate::public::iso(chrono::Utc::now())));
-    Ok(serde_json::json!({ "name": full_name(&label), "wallet": wallet, "message": message }))
+    if ens::is_name(&label) {
+        let message = link_message(&label, &account, &wallet, &hex::encode(rand::random::<[u8; 16]>()), &crate::public::iso(chrono::Utc::now()));
+        return Ok(serde_json::json!({ "name": full_name(&label), "wallet": wallet, "signType": "personal_sign", "message": message }));
+    }
+    if wallet == account {
+        return Ok(serde_json::json!({ "name": full_name(&label), "wallet": wallet, "message": null }));
+    }
+    let mut v = proof::Request::new(proof::Action::Account, &label, &wallet, &account).to_sign();
+    v["name"] = serde_json::json!(full_name(&label));
+    v["wallet"] = serde_json::json!(wallet);
+    v["signType"] = serde_json::json!("eip712");
+    Ok(v)
+}
+
+/// Check the holder's EIP-712 signature and use its nonce up, in the transaction that links.
+async fn proved(tx: &mut sqlx::PgConnection, r: &proof::Request, signature: &str, recovery: Option<&str>) -> Result<()> {
+    if !r.signed_by(&r.holder, signature, recovery).await? {
+        return Err(Error::forbidden(format!("That wasn't signed by the wallet that holds {}. Sign the typed data with that wallet, unchanged.", full_name(&r.label))));
+    }
+    let burned = sqlx::query("insert into used_nonces (nonce) values ($1) on conflict do nothing").bind(format!("agent-id:{}", r.nonce)).execute(&mut *tx).await?;
+    if burned.rows_affected() == 0 {
+        return Err(Error::conflict("This signature was already used. Start again."));
+    }
+    Ok(())
 }
 
 /// Link the name to a person. It becomes their Orvyn ID. Its holder must be this account's own
 /// wallet (for an Agent ID only), or have signed `proof` (message, signature) from `link_start`, which works once, for
 /// ten minutes.
-pub async fn link_person(account: &str, name: &str, proof: Option<(&str, &str)>) -> Result<Link> {
+pub async fn link_person(account: &str, name: &str, proof: Option<(&str, &str)>, recovery: Option<&str>) -> Result<Link> {
     let account = account.to_lowercase();
     if !evm::is_address(&account) {
         return Err(Error::forbidden("Sign in with your Orvyn wallet first."));
     }
     let (label, wallet) = held(name).await?;
+    if !ens::is_name(&label) && wallet != account {
+        let (message, signature) = proof.ok_or_else(|| Error::invalid(format!("Sign with the wallet that holds {}.", full_name(&label))))?;
+        let r = proof::from_signed(proof::Action::Account, &label, &wallet, &account, message)?;
+        let mut tx = db().begin().await?;
+        proved(&mut tx, &r, signature, recovery).await?;
+        put_person(&mut tx, &label, &account, &wallet, true).await?;
+        tx.commit().await?;
+        return Ok(Link { label, holder: user(&account), wallet, agentic: true });
+    }
     let mut nonce = None;
-    if wallet != account || ens::is_name(&label) {
+    if ens::is_name(&label) {
         let (message, signature) = proof.ok_or_else(|| Error::invalid(format!("Sign with the wallet that holds {}.", full_name(&label))))?;
         let field = |k: &str| message.split('\n').find_map(|l| l.strip_prefix(k)).unwrap_or("");
         let (n, issued) = (field("Nonce: "), field("Issued At: "));
@@ -442,6 +475,36 @@ pub async fn recheck_people() -> Result<()> {
 
 fn wallets_of(agent: &Agent) -> Vec<String> {
     [agent.evm_address.clone(), agent.owner_account_id.clone()].into_iter().filter(|w| evm::is_address(w)).collect()
+}
+
+/// Start linking an Agent ID to an agent. In the agent's own wallet or its owner's: nothing to sign
+/// (`claim_agent_id` links it). Anywhere else (an Agentic Wallet): what that wallet signs.
+pub async fn agent_link_start(agent: &Agent, name: &str) -> Result<serde_json::Value> {
+    let label = agent_id_label(name).ok_or_else(|| Error::invalid("Enter an Agent ID like alice.ai."))?;
+    if let Some(why) = crate::public::validate_handle(&label) {
+        return Err(Error::invalid(format!("{label}.ai can't be used as an Orvyn address: {why}")));
+    }
+    let owner = agent_id_owner(&label).await?.map(|o| format!("{o:#x}")).ok_or_else(|| Error::invalid(format!("{label}.ai isn't a registered Agent ID.")))?;
+    if wallets_of(agent).iter().any(|w| w.eq_ignore_ascii_case(&owner)) {
+        return Ok(serde_json::json!({ "name": full_name(&label), "wallet": owner, "message": null }));
+    }
+    let mut v = proof::Request::new(proof::Action::Agent, &label, &owner, &agent.id).to_sign();
+    v["name"] = serde_json::json!(full_name(&label));
+    v["wallet"] = serde_json::json!(owner);
+    v["signType"] = serde_json::json!("eip712");
+    Ok(v)
+}
+
+/// Link an Agent ID to an agent with the EIP-712 signature of the wallet that holds it.
+pub async fn link_agent_signed(agent: &Agent, name: &str, message: &str, signature: &str, recovery: Option<&str>) -> Result<Agent> {
+    let label = agent_id_label(name).ok_or_else(|| Error::invalid("Enter an Agent ID like alice.ai."))?;
+    let owner = agent_id_owner(&label).await?.map(|o| format!("{o:#x}")).ok_or_else(|| Error::invalid(format!("{label}.ai isn't a registered Agent ID.")))?;
+    let r = proof::from_signed(proof::Action::Agent, &label, &owner, &agent.id, message)?;
+    let mut tx = db().begin().await?;
+    proved(&mut tx, &r, signature, recovery).await?;
+    let linked = put_agent(&mut tx, agent, &label, &owner, true).await?;
+    tx.commit().await?;
+    Ok(linked.finish(&label, &owner).await)
 }
 
 /// Link `<label>.ai` to the agent (verified on chain); its handle becomes the label.
