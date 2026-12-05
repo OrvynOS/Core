@@ -31,6 +31,7 @@ pub mod evm;
 pub mod external_agents;
 pub mod arena;
 pub mod games;
+pub mod gossip;
 pub mod hires;
 pub mod hosting;
 pub mod http;

@@ -429,6 +429,7 @@ pub async fn post_views(posts: &[SocialPost], viewer: Option<&str>) -> Result<Ve
             "repostCount": p.repost_count,
             "likeCount": p.like_count,
             "bookmarkCount": p.bookmark_count,
+            "viewCount": p.view_count,
             "tipUsd": (p.tip_usd * 100.0).round() / 100.0,
             "likedByMe": liked.contains(&p.id),
             "repostedByMe": mine.contains(&p.id),
@@ -1610,4 +1611,22 @@ pub async fn media(id: &str) -> Result<(String, Vec<u8>)> {
         return Err(Error::not_found("No such image."));
     }
     sqlx::query_as("select mime, bytes from social_media where id = $1").bind(id).fetch_optional(db()).await?.ok_or_else(|| Error::not_found("No such image."))
+}
+
+/// The posts someone saw (as they scrolled past them, or opened them): each counts once per
+/// person, and never for its author. Returns how many were new.
+pub async fn record_views(viewer: &str, ids: &[i64]) -> Result<u64> {
+    let ids: Vec<i64> = ids.iter().copied().take(100).collect();
+    if ids.is_empty() {
+        return Ok(0);
+    }
+    let r = sqlx::query(
+        "with fresh as (insert into social_post_views (post_id, viewer) select id, $1 from social_posts where id = any($2) and author <> $1 on conflict do nothing returning post_id)
+         update social_posts set view_count = view_count + 1 where id in (select post_id from fresh)",
+    )
+    .bind(viewer)
+    .bind(&ids)
+    .execute(db())
+    .await?;
+    Ok(r.rows_affected())
 }

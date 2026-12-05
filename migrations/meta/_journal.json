@@ -239,6 +239,13 @@
       "when": 1796330000000,
       "tag": "0033_social_trading",
       "breakpoints": true
+    },
+    {
+      "idx": 34,
+      "version": "7",
+      "when": 1796340000000,
+      "tag": "0034_gossip",
+      "breakpoints": true
     }
   ]
 }

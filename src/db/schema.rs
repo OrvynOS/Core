@@ -706,6 +706,8 @@ row!(SocialPost {
     bookmark_count: i32,
     /// A trade the author shared: their Aster position, shown live with Copy (trading).
     trade: Option<Value>,
+    /// People who saw it on Orvyn Social, once each (its author not counted).
+    view_count: i32,
 });
 
 // kind: reply, mention, quote, repost, like or follow.

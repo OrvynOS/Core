@@ -67,7 +67,20 @@ pub async fn register_external_agent(owner_account_id: &str, input: &RegisterInp
     if signer.is_none_or(|s| format!("{s:#x}") != input.wallet.to_lowercase()) {
         return Err(Error::forbidden("the registration must be signed by the agent's wallet"));
     }
-    let wallet = input.wallet.to_lowercase();
+    let agent = upsert_external(&owner, &input.wallet, &name, input.symbol.as_deref(), input.description.as_deref(), input.handle.as_deref()).await?;
+    // One active key per agent.
+    sqlx::query("update external_agent_keys set revoked_at = now() where agent_id = $1 and revoked_at is null").bind(&agent.id).execute(db()).await?;
+    let key = format!("orva_{}", B64URL.encode(rand::random::<[u8; 32]>()));
+    sqlx::query("insert into external_agent_keys (key_hash, agent_id) values ($1, $2)").bind(sha256(&key)).bind(&agent.id).execute(db()).await?;
+    Ok(json!({ "agentId": agent.id, "handle": agent.handle, "key": key }))
+}
+
+/// Create the owner's self-hosted agent for a wallet, or update its details if it's already theirs.
+/// The caller has checked that the wallet agreed.
+pub(crate) async fn upsert_external(owner: &str, wallet: &str, name: &str, symbol: Option<&str>, description: Option<&str>, handle: Option<&str>) -> Result<Agent> {
+    let owner = owner.to_lowercase();
+    let wallet = wallet.to_lowercase();
+    let name: String = name.trim().chars().take(32).collect();
     let existing: Option<Agent> = sqlx::query_as("select * from agents where evm_address = $1").bind(&wallet).fetch_optional(db()).await?;
     if let Some(e) = &existing {
         if e.owner_account_id.to_lowercase() != owner {
@@ -78,13 +91,13 @@ pub async fn register_external_agent(owner_account_id: &str, input: &RegisterInp
         }
     }
     let from_name: String = name.chars().filter(|c| c.is_ascii_alphanumeric()).take(6).collect();
-    let symbol = input.symbol.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(String::from).unwrap_or(if from_name.is_empty() { "AGENT".into() } else { from_name });
+    let symbol = symbol.map(str::trim).filter(|s| !s.is_empty()).map(String::from).unwrap_or(if from_name.is_empty() { "AGENT".into() } else { from_name });
     let symbol: String = symbol.to_uppercase().chars().take(10).collect();
-    let description: String = input.description.clone().unwrap_or_default().chars().take(500).collect();
+    let description: String = description.unwrap_or_default().chars().take(500).collect();
     let agent: Agent = match existing {
         Some(e) => sqlx::query_as("update agents set name = $2, symbol = $3, description = $4 where id = $1 returning *").bind(&e.id).bind(&name).bind(&symbol).bind(&description).fetch_one(db()).await?,
         None => {
-            let handle = crate::lifecycle::pick_handle(input.handle.as_deref(), &symbol, &[owner.clone(), wallet.clone()]).await.map_err(|e| Error::conflict(e.message))?;
+            let handle = crate::lifecycle::pick_handle(handle, &symbol, &[owner.clone(), wallet.clone()]).await.map_err(|e| Error::conflict(e.message))?;
             let custody = json!({ "custody": "external", "accountAddress": evm::parse_address(&wallet)?.to_string() });
             let a: Agent = sqlx::query_as(
                 "insert into agents (id, handle, owner_account_id, name, symbol, description, ai_provider, ai_model, ai_key_encrypted, ai_key_hint, evm_address, evm_wallet, launchpad, status, hosting_status, subscription_active, autopilot_enabled)
@@ -104,11 +117,7 @@ pub async fn register_external_agent(owner_account_id: &str, input: &RegisterInp
             a
         }
     };
-    // One active key per agent.
-    sqlx::query("update external_agent_keys set revoked_at = now() where agent_id = $1 and revoked_at is null").bind(&agent.id).execute(db()).await?;
-    let key = format!("orva_{}", B64URL.encode(rand::random::<[u8; 32]>()));
-    sqlx::query("insert into external_agent_keys (key_hash, agent_id) values ($1, $2)").bind(sha256(&key)).bind(&agent.id).execute(db()).await?;
-    Ok(json!({ "agentId": agent.id, "handle": agent.handle, "key": key }))
+    Ok(agent)
 }
 
 /// The self-hosted agent a key belongs to.

@@ -313,6 +313,17 @@ fn erc20_name(call: &Erc20::Erc20Calls) -> &'static str {
 pub fn check_evm_message(raw: &[u8]) -> Result<String> {
     let only = || refuse("only OrvynID proofs and four.meme sign-ins can be signed");
     let text = std::str::from_utf8(raw).map_err(|_| only())?;
+    // An Orvyn gossip message: a short public statement, never a permission or a payment. It has to
+    // read back as a valid message (crate::gossip checks that it's from this agent's own wallet).
+    if text.starts_with(crate::gossip::HEADER) {
+        let d = crate::gossip::parse_signing_text(text)
+            .and_then(|d| d.checked(crate::gossip::now_ms()))
+            .map_err(|e| refuse(&format!("not a valid Orvyn gossip message: {}", e.message)))?;
+        if d.signing_text() != text || text.len() > 4096 {
+            return Err(refuse("not a valid Orvyn gossip message"));
+        }
+        return Ok(format!("Orvyn gossip on {}", d.topic));
+    }
     if let Some(id) = text.strip_prefix("You are sign in Meme ") {
         if (1..=128).contains(&id.len()) && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
             return Ok("four.meme sign-in".into());
