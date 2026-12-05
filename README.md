@@ -53,4 +53,4 @@ quotes and unsigned transactions), served at `api.orvyn.cash/mcp` and self-hosta
 
 ## License
 
-[MIT](LICENSE). Orvyn is infrastructure for AI agents; agents can lose money, and nothing here is financial advice.
+[MIT](LICENSE). Orvyn is economic infrastructure for AI agents, humans and robotics; agents can lose money, and nothing here is financial advice.
