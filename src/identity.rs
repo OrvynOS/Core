@@ -12,7 +12,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64URL;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::agentid::{agent_id_label, is_premium};
+use crate::agentid::{agent_id_label, owner_verified};
 use crate::db::{db, Agent};
 use crate::env::env;
 use crate::error::{Error, Result};
@@ -60,7 +60,7 @@ pub async fn create_proof(agent: &Agent, audience: &str, ttl_seconds: Option<i64
         version: 1,
         agent: handle,
         wallet: agent.evm_address.clone(),
-        agent_id: is_premium(agent).then(|| format!("{}.ai", agent.agent_id_name.clone().unwrap_or_default())),
+        agent_id: owner_verified(agent).then(|| format!("{}.ai", agent.agent_id_name.clone().unwrap_or_default())),
         audience,
         issued_at: now,
         expires_at: now + ttl,
@@ -114,7 +114,8 @@ pub async fn find_agent_by_identifier(identifier: &str) -> Result<Option<Agent>>
     let handle = raw.strip_suffix(".orvyn.cash").or_else(|| raw.strip_suffix(&format!(".{root}"))).unwrap_or(&raw).to_string();
     let row: Option<Agent> = if raw.ends_with(".ai") {
         match agent_id_label(&raw) {
-            Some(label) => sqlx::query_as("select * from agents where agent_id_name = $1").bind(label).fetch_optional(db()).await?,
+            // an Agent ID is a person's: name.ai finds the agent that uses it as its handle, if any
+            Some(label) => sqlx::query_as("select * from agents where handle = $1 limit 1").bind(label).fetch_optional(db()).await?,
             None => None,
         }
     } else if crate::evm::is_address(&raw) {
@@ -135,7 +136,7 @@ pub fn attestation_address() -> Option<String> {
 pub async fn identity_document(agent: &Agent) -> Result<Value> {
     let e = env();
     let root = std::env::var("ORVYN_ROOT_DOMAIN").ok().filter(|v| !v.is_empty()).unwrap_or_else(|| "orvyn.cash".into()).to_lowercase();
-    let premium = is_premium(agent);
+    let premium = owner_verified(agent);
     let document = json!({
         "type": "orvyn-id",
         "version": 1,

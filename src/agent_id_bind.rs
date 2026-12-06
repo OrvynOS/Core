@@ -120,14 +120,18 @@ async fn bind_finish(id: &str) -> Result<()> {
     if now.as_deref() != Some(holder.as_str()) {
         return Err(Error::invalid(format!("BNB Chain no longer shows {label}.ai in the wallet that signed. Start again.")));
     }
-    // An agent Orvyn already hosts is linked from the Orvyn app, by its owner.
+    // The Agent ID is a person's: whoever it's linked to on Orvyn already, or else its holder (their
+    // wallet is their account). The agent belongs to them and shows it ("by alice.ai").
+    let linked: Option<String> = sqlx::query_scalar("select substr(holder, 6) from agent_id_links where label = $1 and holder like 'user:%'").bind(&label).fetch_optional(db()).await?;
+    let owner = linked.clone().unwrap_or_else(|| holder.clone());
+    // An agent Orvyn already hosts belongs to its owner, who manages it in the Orvyn app.
     let hosted: Option<Agent> = sqlx::query_as("select * from agents where evm_address = $1 and hosting_status <> 'external'").bind(&wallet).fetch_optional(db()).await?;
     let agent = match hosted {
-        Some(a) if a.owner_account_id.eq_ignore_ascii_case(&holder) => a,
-        Some(_) => return Err(Error::conflict("That wallet is an agent Orvyn hosts for someone else. Its owner links its Agent ID in the Orvyn app.")),
+        Some(a) if a.owner_account_id.eq_ignore_ascii_case(&owner) => a,
+        Some(_) => return Err(Error::conflict("That wallet is an agent Orvyn hosts for someone else.")),
         None => {
             let name = if name.is_empty() { format!("{label}.ai") } else { name };
-            crate::external_agents::upsert_external(&holder, &wallet, &name, None, None, Some(&label)).await?
+            crate::external_agents::upsert_external(&owner, &wallet, &name, None, None, Some(&label)).await?
         }
     };
     let mut tx = db().begin().await?;
@@ -135,10 +139,15 @@ async fn bind_finish(id: &str) -> Result<()> {
     if burned.rows_affected() == 0 {
         return Err(Error::conflict("This binding was already used. Start again."));
     }
-    let linked = agentid::put_agent(&mut tx, &agent, &label, &holder, true).await?;
+    if linked.is_none() {
+        // links it to the holder as a person, and shows it on all their agents
+        agentid::put_person(&mut tx, &label, &holder, &holder, true).await?;
+    } else {
+        sqlx::query("update agents set agent_id_name = $2, agent_id_verified_at = now() where id = $1").bind(&agent.id).bind(&label).execute(&mut *tx).await?;
+    }
     sqlx::query("update agent_id_binds set status = 'bound', agent_id = $2, updated_at = now() where id = $1").bind(id).bind(&agent.id).execute(&mut *tx).await?;
     tx.commit().await?;
-    linked.finish(&label, &holder).await;
+    agentid::note(&agent.id, &format!("Bound to {owner}, whose Binance Agent ID {label}.ai it shows.")).await;
     Ok(())
 }
 

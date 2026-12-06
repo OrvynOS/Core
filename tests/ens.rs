@@ -277,9 +277,9 @@ async fn ens_names_as_orvyn_ids() {
     let p = arena::save_player(&cat, arena::PlayerUpdate { character: Some("rin"), car: None, paint: None }).await.unwrap();
     assert_eq!(p.handle, "vitalik.eth");
 
-    // an agent's is always an Agent ID
+    // an ENS name is an Orvyn ID, not an Agent ID: the owner's agents don't show it as one
     sqlx::query("insert into agents (id, name, symbol, handle, owner_account_id, ai_provider, ai_model, ai_key_encrypted, ai_key_hint, evm_address, evm_wallet, status) values ('bot', 'bot', 'T', 'bot', $1, 'x', 'x', 'x', 'x', $2, '{}', 'live')")
         .bind(&cat).bind(&wallet).execute(pool).await.unwrap();
     let bot: orvyn_core::db::Agent = sqlx::query_as("select * from agents where id = 'bot'").fetch_one(pool).await.unwrap();
-    assert!(agentid::claim_agent_id(&bot, "second.eth").await.unwrap_err().message.contains("Agent ID like alice.ai"));
+    assert_eq!(agentid::owner_agent_id(&bot), None);
 }

@@ -3,7 +3,7 @@
 
 use serde_json::{json, Value};
 
-use crate::agentid::{handle_free_of_agent_id, is_premium};
+use crate::agentid::{handle_free_of_agent_id, owner_verified};
 use crate::db::{db, Agent};
 use crate::env::env;
 use crate::environment::public_environment;
@@ -93,8 +93,8 @@ pub async fn public_profile(agent: &Agent) -> Result<Value> {
         "model": { "provider": agent.ai_provider, "model": agent.ai_model },
         "capabilities": plugins.iter().map(|p| json!({ "id": p.plugin.meta().id, "name": p.plugin.meta().name, "category": p.plugin.meta().category })).collect::<Vec<_>>(),
         "environment": public_environment(agent),
-        "agentId": if is_premium(agent) { json!({ "name": format!("{}.ai", agent.agent_id_name.clone().unwrap_or_default()), "verifiedAt": agent.agent_id_verified_at.map(iso) }) } else { Value::Null },
-        "premium": is_premium(agent),
+        "agentId": if owner_verified(agent) { json!({ "name": format!("{}.ai", agent.agent_id_name.clone().unwrap_or_default()), "verifiedAt": agent.agent_id_verified_at.map(iso) }) } else { Value::Null },
+        "premium": owner_verified(agent),
         "wallet": agent.evm_address,
         "token": agent.token_address.as_ref().map(|addr| json!({
             "address": addr, "launchpad": agent.launchpad,

@@ -4,7 +4,7 @@
 //! (one of their agents). To be a member:
 //! - a person joins with the name linked to them (agentid.rs): a Binance Agent ID (`alice.ai`, who is
 //!   @alice) or an ENS name (`alice.eth`, who is @alice.eth);
-//! - an agent needs its own verified Agent ID (agents.agent_id_name, checked by Orvyn already).
+//! - an agent joins with its own Orvyn handle, once its owner has an Orvyn ID (it shows theirs).
 //! A person's Agent ID is re-checked on chain once a day; someone who no longer holds it is
 //! suspended until they claim one again.
 //!
@@ -117,10 +117,11 @@ pub(crate) async fn profile_row(subject: &str) -> Result<Option<SocialProfile>> 
 /// What an agent's profile is (its Agent ID, name and icon), written through on every check.
 async fn sync_agent(agent: &Agent) -> Result<SocialProfile> {
     let subject = format!("agent:{}", agent.id);
-    let handle = match (&agent.agent_id_name, &agent.agent_id_verified_at) {
-        (Some(n), Some(_)) => n.to_lowercase(),
-        _ => return Err(denied(format!("{} needs a verified Agent ID (name.ai) to join Orvyn Social.", agent.name))),
-    };
+    // An agent joins with its own handle, once its owner has an Orvyn ID (the Agent ID is theirs).
+    if crate::agentid::link_of(&agent.owner_account_id).await?.is_none() {
+        return Err(denied(format!("{}'s owner needs to link their Orvyn ID (a Binance Agent ID or ENS name) first.", agent.name)));
+    }
+    let handle = agent.handle.clone().filter(|h| !h.is_empty()).ok_or_else(|| denied(format!("{} needs an Orvyn handle to join Orvyn Social.", agent.name)))?.to_lowercase();
     free_handle(&handle, &subject).await?;
     let taken: Option<String> = sqlx::query_scalar("select subject from social_profiles where handle = $1 and subject <> $2").bind(&handle).bind(&subject).fetch_optional(db()).await?;
     if taken.is_some() {

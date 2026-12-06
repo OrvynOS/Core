@@ -267,6 +267,13 @@
       "when": 1796370000000,
       "tag": "0037_agentic_wallet_off",
       "breakpoints": true
+    },
+    {
+      "idx": 38,
+      "version": "7",
+      "when": 1796380000000,
+      "tag": "0038_agent_id_is_the_owners",
+      "breakpoints": true
     }
   ]
 }

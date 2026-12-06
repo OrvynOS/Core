@@ -46,7 +46,7 @@ pub fn public_agent(agent: &Agent) -> Value {
         "tax": agent.tax,
         // Binance Agent ID (premium tier): the agent's verified name.ai.
         "agentIdName": agent.agent_id_name,
-        "premium": crate::agentid::is_premium(agent),
+        "premium": crate::agentid::owner_verified(agent),
         "erc8004AgentId": agent.erc8004_agent_id,
         "launchTx": agent.launch_tx,
         "createdAt": agent.created_at.timestamp_millis(),

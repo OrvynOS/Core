@@ -92,7 +92,7 @@ pub async fn agent_card(a: &Agent) -> Result<Value> {
         "id": a.id,
         "name": a.name,
         "icon": a.icon,
-        "handle": a.agent_id_name.as_ref().filter(|_| a.agent_id_verified_at.is_some()),
+        "handle": a.handle,
         "offer": stats["offer"],
         "jobsDone": stats["jobsDone"],
         "url": format!("{}/marketplace/{}", app_base(), a.id),

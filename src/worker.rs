@@ -34,8 +34,8 @@ fn schedule(task: &str, a: &Agent) -> Option<(f64, bool)> {
         "launch" => (30.0, a.launchpad != "none" && a.token_address.is_none() && (a.status == "awaiting_funds" || (live && a.launch_tx.is_none()))),
         // Watch the launchpad curve until the token graduates to PancakeSwap.
         "sync-launch" => (minutes(5.0), live && a.token_address.is_some() && !a.graduated),
-        // Binance Agent ID (premium): still held by the agent or its owner?
-        "agent-id" => (minutes(60.0), a.agent_id_name.is_some()),
+        // Agent IDs are people's (rechecked with the person in recheck_people): no agent job.
+        "agent-id" => (minutes(60.0), false),
         // OrvynID NFT: issued to live agents, and kept in line (handle, wallet, ERC-8004, Agent ID).
         "orvyn-id" => (minutes(30.0), live && a.handle.is_some() && crate::orvyn_id::enabled()),
         // Self-hosted agents aren't hosted or billed by Orvyn...
@@ -61,7 +61,7 @@ async fn run_core(task: &str, agent: Agent) -> Result<()> {
     match task {
         "launch" => crate::lifecycle::try_launch(agent).await.map(drop),
         "sync-launch" => crate::lifecycle::sync_launch(agent).await.map(drop),
-        "agent-id" => crate::agentid::recheck_agent_id(&agent).await.map(drop),
+        "agent-id" => Ok(()),
         "orvyn-id" => crate::orvyn_id::sync(&agent).await.map(drop),
         "billing" => crate::subscription::run_billing(agent).await.map(drop),
         "self-hosted-tier" => crate::billing::sync_self_hosted_tier(agent).await.map(drop),

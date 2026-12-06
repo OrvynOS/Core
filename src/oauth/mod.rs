@@ -503,7 +503,7 @@ pub async fn claims_for(subject: &str, scope: &[String]) -> OResult<Map<String, 
     }
     if has("agent") {
         let e = crate::environment::public_environment(&a);
-        out.insert("agent_id_name".into(), if crate::agentid::is_premium(&a) { json!(format!("{}.ai", a.agent_id_name.clone().unwrap_or_default())) } else { Value::Null });
+        out.insert("agent_id_name".into(), if crate::agentid::owner_verified(&a) { json!(format!("{}.ai", a.agent_id_name.clone().unwrap_or_default())) } else { Value::Null });
         out.insert("erc8004_agent_id".into(), json!(a.erc8004_agent_id));
         out.insert("agent_status".into(), json!(a.status));
         // Where and on what the agent runs (compact: the full record is in its OrvynID).

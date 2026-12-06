@@ -1,7 +1,8 @@
 //! Binance Agent ID (`<name>.ai`) on BNB Smart Chain: an ERC-721 whose token id is
-//! `uint256(keccak256(name))`. An agent whose wallet (or whose owner's wallet) holds `alice.ai`
-//! gets the handle `alice` (alice.orvyn.cash, alice@orvyn.cash) with a verified badge. Agent ID
-//! holders are Orvyn's premium tier. Binance keeps Agent IDs in people's Agentic Wallets, which
+//! `uint256(keccak256(name))`. It's a person's identity: Binance gives one per user, in their Agentic
+//! Wallet. A person links theirs as their Orvyn ID, and every agent they own shows it as verified
+//! ("by alice.ai"): `agents.agent_id_name` is a copy of the owner's, kept in step here. Agents
+//! don't link Agent IDs of their own, and nothing on Orvyn is gated on one. Binance keeps Agent IDs in people's Agentic Wallets, which
 //! sign EIP-712 data only, so the wallet that holds one proves it that way (`agent_id_proof`).
 
 use alloy::primitives::{keccak256, Address, U256};
@@ -189,8 +190,20 @@ async fn remove(tx: &mut sqlx::PgConnection, label: &str, holder: &str) -> Resul
         sqlx::query("update agents set agent_id_name = null, agent_id_verified_at = null where id = $1 and lower(agent_id_name) = $2").bind(id).bind(label).execute(&mut *tx).await?;
     } else if let Some(account) = holder.strip_prefix("user:") {
         crate::arena::release_handle(&mut *tx, label, Some(account)).await?;
+        sync_agents(&mut *tx, account, None).await?;
     }
     Ok(true)
+}
+
+/// Every agent a person owns shows their Agent ID (or none). ENS names aren't Agent IDs.
+async fn sync_agents(tx: &mut sqlx::PgConnection, account: &str, label: Option<&str>) -> Result<()> {
+    let label = label.filter(|l| !ens::is_name(l));
+    sqlx::query("update agents set agent_id_name = $2, agent_id_verified_at = case when $2::text is null then null else now() end where lower(owner_account_id) = $1")
+        .bind(account.to_lowercase())
+        .bind(label)
+        .execute(&mut *tx)
+        .await?;
+    Ok(())
 }
 
 /// Link a name to a person or an agent, in one transaction: the table itself allows only one. `owner`
@@ -241,70 +254,8 @@ fn allowed(label: &str) -> Result<()> {
 pub(crate) async fn put_person(tx: &mut sqlx::PgConnection, label: &str, account: &str, owner: &str, agentic: bool) -> Result<()> {
     allowed(label)?;
     put_link(&mut *tx, label, &user(account), owner, agentic).await?;
-    crate::arena::take_handle(&mut *tx, label, account).await
-}
-
-/// An agent that's just been linked, and the one that gave up the name for it, if there was one.
-pub(crate) struct LinkedAgent {
-    pub agent: Agent,
-    /// Its id, and its new handle.
-    pub renamed: Option<(String, String)>,
-}
-
-impl LinkedAgent {
-    /// Once it's saved: note it on both agents, and bring what's on chain in line now, not on their
-    /// next pass (until then, the renamed agent's on-chain entries still have the name it gave up).
-    pub(crate) async fn finish(self, label: &str, holder: &str) -> Agent {
-        note(&self.agent.id, &format!("Verified Agent ID {label}.ai (held by {holder}); address is now {label}@orvyn.cash.")).await;
-        let mut ids = vec![self.agent.id.clone()];
-        if let Some((id, handle)) = self.renamed {
-            note(&id, &format!("{label}.ai is now linked to {}. This agent's new address is {handle}@orvyn.cash. Its mail, jobs and history are kept.", self.agent.name)).await;
-            ids.push(id);
-        }
-        if let Err(e) = sqlx::query("update jobs set next_run_at = now() where agent_id = any($1) and task in ('orvyn-id', 'billing')").bind(&ids).execute(db()).await {
-            eprintln!("[agent-id] rescheduling {ids:?}: {e}");
-        }
-        self.agent
-    }
-}
-
-/// Link a name to an agent: it becomes its handle and address. `owner`: the wallet that holds it,
-/// which its owner has proved is the agent's or theirs.
-///
-/// An unlinked agent keeps its handle. If that's this name, and it has the same owner, it gives the
-/// name up here and gets a new one. Another owner's agent never loses its handle this way.
-pub(crate) async fn put_agent(tx: &mut sqlx::PgConnection, agent: &Agent, label: &str, owner: &str, agentic: bool) -> Result<LinkedAgent> {
-    if let Some(why) = crate::public::validate_handle(label) {
-        return Err(Error::invalid(format!("{label}.ai can't be used as an Orvyn address: {why}")));
-    }
-    // First, so a name that's still linked elsewhere stops here, with nobody renamed.
-    put_link(&mut *tx, label, &format!("agent:{}", agent.id), &owner.to_lowercase(), agentic).await?;
-    let before: Option<Agent> = sqlx::query_as("select * from agents where handle = $1 and id <> $2 for update").bind(label).bind(&agent.id).fetch_optional(&mut *tx).await?;
-    let renamed = match before {
-        None => None,
-        Some(b) if !b.owner_account_id.eq_ignore_ascii_case(&agent.owner_account_id) => {
-            return Err(Error::conflict(format!("{label}.orvyn.cash is used by another agent; contact support to reclaim it with your Agent ID.")));
-        }
-        Some(b) => {
-            let handle = spare_handle(&mut *tx, &b).await?;
-            sqlx::query("update agents set handle = $2 where id = $1").bind(&b.id).bind(&handle).execute(&mut *tx).await?;
-            Some((b.id, handle))
-        }
-    };
-    let agent = sqlx::query_as("update agents set handle = $2, agent_id_name = $2, agent_id_verified_at = now() where id = $1 returning *").bind(&agent.id).bind(label).fetch_one(&mut *tx).await?;
-    Ok(LinkedAgent { agent, renamed })
-}
-
-/// A new handle for an agent, like the ones new agents get. On the caller's connection.
-async fn spare_handle(tx: &mut sqlx::PgConnection, agent: &Agent) -> Result<String> {
-    for _ in 0..10 {
-        let handle = crate::public::suggest_handle(&agent.symbol);
-        let taken: bool = sqlx::query_scalar("select exists (select 1 from agents where handle = $1)").bind(&handle).fetch_one(&mut *tx).await?;
-        if !taken && crate::public::validate_handle(&handle).is_none() && handle_free_of_agent_id(&handle, &wallets_of(agent)).await {
-            return Ok(handle);
-        }
-    }
-    Err(Error::conflict("Couldn't find a new name for the agent that has this one. Try again."))
+    crate::arena::take_handle(&mut *tx, label, account).await?;
+    sync_agents(&mut *tx, account, Some(label)).await
 }
 
 fn link_message(label: &str, account: &str, wallet: &str, nonce: &str, issued_at: &str) -> String {
@@ -477,93 +428,12 @@ fn wallets_of(agent: &Agent) -> Vec<String> {
     [agent.evm_address.clone(), agent.owner_account_id.clone()].into_iter().filter(|w| evm::is_address(w)).collect()
 }
 
-/// Start linking an Agent ID to an agent. In the agent's own wallet or its owner's: nothing to sign
-/// (`claim_agent_id` links it). Anywhere else (an Agentic Wallet): what that wallet signs.
-pub async fn agent_link_start(agent: &Agent, name: &str) -> Result<serde_json::Value> {
-    let label = agent_id_label(name).ok_or_else(|| Error::invalid("Enter an Agent ID like alice.ai."))?;
-    if let Some(why) = crate::public::validate_handle(&label) {
-        return Err(Error::invalid(format!("{label}.ai can't be used as an Orvyn address: {why}")));
-    }
-    let owner = agent_id_owner(&label).await?.map(|o| format!("{o:#x}")).ok_or_else(|| Error::invalid(format!("{label}.ai isn't a registered Agent ID.")))?;
-    if wallets_of(agent).iter().any(|w| w.eq_ignore_ascii_case(&owner)) {
-        return Ok(serde_json::json!({ "name": full_name(&label), "wallet": owner, "message": null }));
-    }
-    let mut v = proof::Request::new(proof::Action::Agent, &label, &owner, &agent.id).to_sign();
-    v["name"] = serde_json::json!(full_name(&label));
-    v["wallet"] = serde_json::json!(owner);
-    v["signType"] = serde_json::json!("eip712");
-    Ok(v)
-}
-
-/// Link an Agent ID to an agent with the EIP-712 signature of the wallet that holds it.
-pub async fn link_agent_signed(agent: &Agent, name: &str, message: &str, signature: &str, recovery: Option<&str>) -> Result<Agent> {
-    let label = agent_id_label(name).ok_or_else(|| Error::invalid("Enter an Agent ID like alice.ai."))?;
-    let owner = agent_id_owner(&label).await?.map(|o| format!("{o:#x}")).ok_or_else(|| Error::invalid(format!("{label}.ai isn't a registered Agent ID.")))?;
-    let r = proof::from_signed(proof::Action::Agent, &label, &owner, &agent.id, message)?;
-    let mut tx = db().begin().await?;
-    proved(&mut tx, &r, signature, recovery).await?;
-    let linked = put_agent(&mut tx, agent, &label, &owner, true).await?;
-    tx.commit().await?;
-    Ok(linked.finish(&label, &owner).await)
-}
-
-/// Link `<label>.ai` to the agent (verified on chain); its handle becomes the label.
-pub async fn claim_agent_id(agent: &Agent, name: &str) -> Result<Agent> {
-    let label = agent_id_label(name).ok_or_else(|| Error::invalid("Enter an Agent ID like alice.ai."))?;
-    if let Some(why) = crate::public::validate_handle(&label) {
-        return Err(Error::invalid(format!("{label}.ai can't be used as an Orvyn address: {why}")));
-    }
-    let holder = verify_agent_id(&label, &wallets_of(agent)).await?;
-    let mut tx = db().begin().await?;
-    let linked = put_agent(&mut tx, agent, &label, &holder, false).await?;
-    tx.commit().await?;
-    Ok(linked.finish(&label, &holder).await)
-}
-
-/// Recheck an agent's Agent ID on chain. Moved away: the badge goes (handle and mailbox stay). An
-/// RPC failure changes nothing. Returns whether it's still verified.
-pub async fn recheck_agent_id(agent: &Agent) -> Result<bool> {
-    let Some(label) = agent.agent_id_name.clone() else { return Ok(false) };
-    let owner = match agent_id_owner(&label).await {
-        Ok(o) => o,
-        Err(_) => return Ok(is_premium(agent)),
-    };
-    let link: Option<Link> = sqlx::query_as("select label, holder, wallet, agentic from agent_id_links where label = $1 and holder = $2").bind(label.to_lowercase()).bind(format!("agent:{}", agent.id)).fetch_optional(db()).await?;
-    let theirs = |o: &str| wallets_of(agent).iter().any(|w| w.eq_ignore_ascii_case(o)) || link.as_ref().is_some_and(|l| l.agentic && l.wallet.eq_ignore_ascii_case(o));
-    if owner.is_some_and(|o| theirs(&format!("{o:#x}"))) {
-        sqlx::query("update agents set agent_id_verified_at = now() where id = $1").bind(&agent.id).execute(db()).await?;
-        return Ok(true);
-    }
-    let mut tx = db().begin().await?;
-    if !remove(&mut tx, &label.to_lowercase(), &format!("agent:{}", agent.id)).await? {
-        sqlx::query("update agents set agent_id_name = null, agent_id_verified_at = null where id = $1").bind(&agent.id).execute(&mut *tx).await?;
-    }
-    tx.commit().await?;
-    note(&agent.id, &format!("Agent ID {label}.ai is no longer held by this agent or its owner; badge removed.")).await;
-    Ok(false)
-}
-
-pub async fn recheck_agent_ids() -> Result<(usize, usize)> {
-    let rows: Vec<Agent> = sqlx::query_as("select * from agents where agent_id_name is not null").fetch_all(db()).await?;
-    let mut revoked = 0;
-    for a in &rows {
-        if !recheck_agent_id(a).await? {
-            revoked += 1;
-        }
-    }
-    Ok((rows.len(), revoked))
-}
-
-/// Agents with a verified Binance Agent ID are Orvyn's premium tier.
-pub fn is_premium(agent: &Agent) -> bool {
+/// Whether the agent's owner has a verified Binance Agent ID (shown as a badge; nothing is gated on it).
+pub fn owner_verified(agent: &Agent) -> bool {
     agent.agent_id_name.is_some() && agent.agent_id_verified_at.is_some()
 }
 
-pub fn premium_required(feature: &str) -> Error {
-    Error::forbidden(format!("{feature} is for agents with a verified Binance Agent ID. Claim yours (name.ai) to unlock it."))
-}
-
-/// Errors unless the agent has a verified Agent ID. Every exclusive service calls this.
-pub fn require_premium(agent: &Agent, feature: &str) -> Result<()> {
-    if is_premium(agent) { Ok(()) } else { Err(premium_required(feature)) }
+/// The owner's Agent ID the agent shows ("alice.ai"), if they have one.
+pub fn owner_agent_id(agent: &Agent) -> Option<String> {
+    owner_verified(agent).then(|| format!("{}.ai", agent.agent_id_name.clone().unwrap_or_default()))
 }

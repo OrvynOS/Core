@@ -101,7 +101,7 @@ pub async fn resolve_payee(input: &str) -> Result<Payee> {
         let lower = raw.to_lowercase();
         let suffix = format!(".{}", root_domain());
         let handle = lower.strip_suffix(&suffix).unwrap_or(&lower);
-        let row: Option<(String, Option<String>)> = sqlx::query_as("select evm_address, handle from agents where handle = $1 or agent_id_name = $1 limit 1").bind(handle).fetch_optional(db()).await?;
+        let row: Option<(String, Option<String>)> = sqlx::query_as("select evm_address, handle from agents where handle = $1 limit 1").bind(handle).fetch_optional(db()).await?;
         let (address, h) = row.ok_or_else(|| pay_error(format!("no agent called {raw}; use name.ai, an Orvyn handle or a 0x address")))?;
         Payee { address: evm::parse_address(&address)?, label: format!("{} (Orvyn)", h.unwrap_or_default()) }
     };
