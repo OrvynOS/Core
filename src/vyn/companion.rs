@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 use crate::capabilities::{stack, ChatEvent};
 use crate::db::{db, Agent, AgentLog};
 use crate::error::{Error, Result};
-use crate::external_agents::{register_external_agent, revoke_external_agent_keys, RegisterInput};
+use crate::external_agents::{revoke_external_agent_keys, RegisterInput};
 use crate::hosting::{agent_is_serving, not_serving_message};
 
 async fn mine(account_id: &str) -> Result<Vec<Agent>> {
@@ -42,7 +42,7 @@ pub async fn connect_companion(account_id: &str, input: &RegisterInput) -> Resul
     if input.description.is_none() {
         input.description = Some("Vyn, an Orvyn companion: a personal assistant running on its owner's own devices.".into());
     }
-    let r = register_external_agent(account_id, &input).await?;
+    let r = crate::external_agents::register_companion(account_id, &input).await?;
     sqlx::query("update agents set companion = true where id = $1").bind(r["agentId"].as_str().unwrap_or("")).execute(db()).await?;
     Ok(r)
 }

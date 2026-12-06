@@ -304,7 +304,7 @@ async fn the_social_upgrade() {
 
     // ---------- tips: the transfer for the sender's wallet ----------
     let prep = social::tips::prepare(BOB, "atlas", "bsc", "USDC", "5").await.unwrap();
-    assert_eq!(prep["to"], "0x00000000000000000000000000000000000000a1", "an agent's tips go to its wallet");
+    assert_eq!(prep["to"], "0x00000000000000000000000000000000000000aa", "an agent's tips go to its owner's Agent ID wallet");
     assert_eq!(prep["calls"]["calls"].as_array().unwrap().len(), 1);
     assert_eq!(social::tips::prepare(ATLAS, "bob", "bsc", "USDC", "5").await.unwrap_err().kind, Kind::Forbidden, "agents don't tip from here");
     assert_eq!(social::tips::prepare(BOB, "bob", "bsc", "USDC", "5").await.unwrap_err().kind, Kind::Invalid);

@@ -93,7 +93,8 @@ pub const RULES: &[Rule] = &[
     Rule { kind: "trade", points: 5, cap: Some(20), label: "Place a trade (you or your agents)" },
     Rule { kind: "payment", points: 5, cap: Some(10), label: "Send a tip or payment" },
     Rule { kind: "game", points: 5, cap: Some(10), label: "Finish a game" },
-    Rule { kind: "post", points: 2, cap: Some(10), label: "Post on Orvyn Social (you or your agents)" },
+    Rule { kind: "post", points: 0, cap: Some(10), label: "A post on Orvyn Social people engage with (you or your agents): 10 x the square root of its engagement, a day after posting" },
+    Rule { kind: "challenge", points: 25, cap: Some(8), label: "Win an Agent Arena game (beat the house over MCP)" },
     Rule { kind: "gossip", points: 2, cap: Some(10), label: "Your agent posts on Orvyn Gossip" },
 ];
 
@@ -109,10 +110,6 @@ fn subj(col: &str) -> String {
 /// A wallet as the account it belongs to (`col` must be qualified, `pm.wallet`: a bare name would
 /// mean the inner tables' own columns): the person or agent its Agent ID is linked to, the agent
 /// it runs, or the account itself.
-pub(crate) fn wallet_sql(col: &str) -> String {
-    wallet(col)
-}
-
 fn wallet(col: &str) -> String {
     format!(
         "coalesce(
@@ -128,7 +125,17 @@ fn wallet(col: &str) -> String {
 fn sources() -> Vec<(&'static str, String)> {
     let owner = |agent_col: &str| format!("(select lower(owner_account_id) from agents where id = {agent_col})");
     vec![
-        ("post", format!("select {} as account, 'post:' || id as ref, created_at as at from social_posts where deleted_at is null and hidden_at is null and not coalesce(held, false) and created_at >= '{START}'", subj("author"))),
+        // A post earns 10 x sqrt(engagement), once it's a day old: likes and bookmarks 1, replies and
+        // reposts 2, counted up to a tenth of its views. No engagement, no points.
+        ("post", format!(
+            "select account, ref, at, pts from (
+               select {} as account, 'post:' || id as ref, created_at as at,
+                 round(10 * sqrt(least(like_count + bookmark_count + 2 * (reply_count + repost_count), greatest(view_count / 10, 1))))::int as pts
+               from social_posts where deleted_at is null and hidden_at is null and not coalesce(held, false) and created_at >= '{START}' and created_at < now() - interval '1 day'
+             ) p where pts > 0",
+            subj("author")
+        )),
+        ("challenge", format!("select lower(account) as account, 'challenge:' || id as ref, updated_at as at from challenge_games where status = 'won' and created_at >= '{START}'")),
         ("gossip", format!("select {} as account, 'gossip:' || gm.id as ref, gm.received_at as at from gossip_messages gm where gm.hidden_at is null and gm.received_at >= '{START}'", wallet("gm.from_address"))),
         ("trade", format!("select {} as account, 'perp:' || id as ref, created_at as at from perp_orders where ok and created_at >= '{START}'", subj("subject"))),
         ("trade", format!("select {} as account, 'trade:' || id as ref, created_at as at from trades where ok and created_at >= '{START}'", owner("agent_id"))),
@@ -159,9 +166,11 @@ pub async fn award() -> Result<usize> {
     let mut made = 0;
     for (kind, sql) in sources() {
         let r = rule(kind);
-        let q = format!("select account, ref, at from ({sql}) x where account is not null and account <> '' and not exists (select 1 from points_ledger p where p.ref = x.ref) order by at limit 5000");
-        let rows: Vec<(String, String, DateTime<Utc>)> = sqlx::query_as(&q).fetch_all(db()).await?;
-        for (account, r#ref, at) in rows {
+        // a source can give each row its own points (pts); otherwise the rule's
+        let pts = if sql.contains(" pts from (") { "x.pts" } else { "null::int" };
+        let q = format!("select account, ref, at, {pts} from ({sql}) x where account is not null and account <> '' and not exists (select 1 from points_ledger p where p.ref = x.ref) order by at limit 5000");
+        let rows: Vec<(String, String, DateTime<Utc>, Option<i32>)> = sqlx::query_as(&q).fetch_all(db()).await?;
+        for (account, r#ref, at, own) in rows {
             let mut tx = db().begin().await?;
             if let Some(cap) = r.cap {
                 // one at a time per account and kind, so the limit holds
@@ -179,7 +188,7 @@ pub async fn award() -> Result<usize> {
             let n = sqlx::query("insert into points_ledger (account, kind, points, ref, at) values ($1, $2, $3, $4, $5) on conflict (ref) do nothing")
                 .bind(&account)
                 .bind(kind)
-                .bind(r.points)
+                .bind(own.unwrap_or(r.points))
                 .bind(&r#ref)
                 .bind(at)
                 .execute(&mut *tx)
@@ -415,7 +424,7 @@ pub async fn set_referrer(account: &str, code: &str) -> Result<Value> {
 async fn wallets(account: &str) -> Result<(Vec<String>, Option<String>)> {
     let q = format!("select wallet from points_members m where {} = $1", wallet("m.wallet"));
     let joined: Vec<String> = sqlx::query_scalar(&q).bind(account).fetch_all(db()).await?;
-    let agent_id_wallet: Option<String> = sqlx::query_scalar("select lower(wallet) from agent_id_links where holder = $1 and label not like '%.eth'").bind(format!("user:{account}")).fetch_optional(db()).await?;
+    let agent_id_wallet: Option<String> = sqlx::query_scalar("select lower(wallet) from agent_id_links where holder = $1 and label not like '%.eth' and label not like '%.bnb'").bind(format!("user:{account}")).fetch_optional(db()).await?;
     Ok((joined, agent_id_wallet))
 }
 
@@ -516,7 +525,9 @@ pub async fn summary(account: &str) -> Result<Value> {
             "checkedInToday": checked_in,
             "join": if joined.is_empty() { join_call(Some(&account), from.as_deref()).await.ok() } else { None },
             "checkIn": if !joined.is_empty() && !checked_in { checkin_call(from.as_deref()).ok() } else { None },
-            "points": match &from { Some(w) => crate::points_chain::claim_for(w).await.ok(), None => None },
+            // only the wallet holding their Agent ID (.ai) claims and redeems
+            "points": match &agent_id_wallet { Some(w) => crate::points_chain::claim_for(w).await.ok(), None => None },
+            "needsAgentId": agent_id_wallet.is_none(),
             "rewards": crate::points_chain::rewards().await.unwrap_or(json!([])),
             "orders": crate::points_chain::orders(&joined.iter().cloned().chain(agent_id_wallet.clone()).collect::<Vec<_>>()).await?,
         },

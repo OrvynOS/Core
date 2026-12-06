@@ -48,6 +48,15 @@ pub struct RegisterInput {
 /// Register (or reconnect) the owner's self-hosted agent. Re-registering the same wallet for the
 /// same owner updates its details and issues a new key (the old one stops working).
 pub async fn register_external_agent(owner_account_id: &str, input: &RegisterInput) -> Result<Value> {
+    register(owner_account_id, input, true).await
+}
+
+/// Vyn, the person's companion: registered the same way, but not their one agent.
+pub async fn register_companion(owner_account_id: &str, input: &RegisterInput) -> Result<Value> {
+    register(owner_account_id, input, false).await
+}
+
+async fn register(owner_account_id: &str, input: &RegisterInput, one_per_person: bool) -> Result<Value> {
     let owner = owner_account_id.to_lowercase();
     if !evm::is_address(&input.wallet) {
         return Err(Error::invalid("wallet must be a 0x address"));
@@ -67,7 +76,7 @@ pub async fn register_external_agent(owner_account_id: &str, input: &RegisterInp
     if signer.is_none_or(|s| format!("{s:#x}") != input.wallet.to_lowercase()) {
         return Err(Error::forbidden("the registration must be signed by the agent's wallet"));
     }
-    let agent = upsert_external(&owner, &input.wallet, &name, input.symbol.as_deref(), input.description.as_deref(), input.handle.as_deref()).await?;
+    let agent = upsert_external(&owner, &input.wallet, &name, input.symbol.as_deref(), input.description.as_deref(), input.handle.as_deref(), one_per_person).await?;
     // One active key per agent.
     sqlx::query("update external_agent_keys set revoked_at = now() where agent_id = $1 and revoked_at is null").bind(&agent.id).execute(db()).await?;
     let key = format!("orva_{}", B64URL.encode(rand::random::<[u8; 32]>()));
@@ -77,7 +86,7 @@ pub async fn register_external_agent(owner_account_id: &str, input: &RegisterInp
 
 /// Create the owner's self-hosted agent for a wallet, or update its details if it's already theirs.
 /// The caller has checked that the wallet agreed.
-pub(crate) async fn upsert_external(owner: &str, wallet: &str, name: &str, symbol: Option<&str>, description: Option<&str>, handle: Option<&str>) -> Result<Agent> {
+pub(crate) async fn upsert_external(owner: &str, wallet: &str, name: &str, symbol: Option<&str>, description: Option<&str>, handle: Option<&str>, one_per_person: bool) -> Result<Agent> {
     let owner = owner.to_lowercase();
     let wallet = wallet.to_lowercase();
     let name: String = name.trim().chars().take(32).collect();
@@ -89,6 +98,9 @@ pub(crate) async fn upsert_external(owner: &str, wallet: &str, name: &str, symbo
         if e.hosting_status != "external" {
             return Err(Error::conflict("this wallet is an agent Orvyn hosts"));
         }
+    }
+    if existing.is_none() && one_per_person {
+        crate::lifecycle::ensure_first_agent(&owner).await?;
     }
     let from_name: String = name.chars().filter(|c| c.is_ascii_alphanumeric()).take(6).collect();
     let symbol = symbol.map(str::trim).filter(|s| !s.is_empty()).map(String::from).unwrap_or(if from_name.is_empty() { "AGENT".into() } else { from_name });

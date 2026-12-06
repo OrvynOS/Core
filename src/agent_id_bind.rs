@@ -131,7 +131,7 @@ async fn bind_finish(id: &str) -> Result<()> {
         Some(_) => return Err(Error::conflict("That wallet is an agent Orvyn hosts for someone else.")),
         None => {
             let name = if name.is_empty() { format!("{label}.ai") } else { name };
-            crate::external_agents::upsert_external(&owner, &wallet, &name, None, None, Some(&label)).await?
+            crate::external_agents::upsert_external(&owner, &wallet, &name, None, None, Some(&label), true).await?
         }
     };
     let mut tx = db().begin().await?;

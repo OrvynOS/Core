@@ -82,10 +82,21 @@ pub async fn pick_handle(requested: Option<&str>, symbol: &str, wallets: &[Strin
     Err(Error::conflict("Couldn't generate a free handle; pick one."))
 }
 
+/// One agent per person on Orvyn (from 2026-12-06; people who already had more keep them). Vyn, their
+/// companion, doesn't count.
+pub async fn ensure_first_agent(owner: &str) -> Result<()> {
+    let has: bool = sqlx::query_scalar("select exists (select 1 from agents where lower(owner_account_id) = $1 and not companion)").bind(owner.to_lowercase()).fetch_one(db()).await?;
+    if has {
+        return Err(Error::conflict("You already have an agent on Orvyn: it's one agent per person."));
+    }
+    Ok(())
+}
+
 pub async fn create_agent(input: CreateAgentInput) -> Result<Agent> {
     let chosen = starting_capabilities(&input.capabilities, input.plugins.as_deref())?;
     let tax = validate_tax(input.tax.as_ref())?;
     let owner = input.owner_account_id.to_lowercase();
+    ensure_first_agent(&owner).await?;
     let handle = pick_handle(input.handle.as_deref(), &input.symbol, std::slice::from_ref(&owner)).await?;
     let ai = input.ai.clone().ok_or_else(|| Error::invalid("Choose an AI provider, model and key."))?;
     let api_key = ai.api_key.trim().to_string();

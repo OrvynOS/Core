@@ -1,8 +1,9 @@
 //! Bringing Orvyn Points on chain (OrvynPoints on BNB Chain), and spending them.
 //!
-//! Every few hours Orvyn takes each account's total (`points_ledger`), names the wallet it goes to
-//! (the wallet it joined with, else its linked Agent ID's wallet, else the account's own address),
-//! builds a Merkle tree of the cumulative totals, and the operator posts its root. Wallets claim
+//! Every few hours Orvyn takes each account's total (`points_ledger`) and puts it on the wallet that
+//! holds the person's Binance Agent ID (.ai): only that wallet claims and redeems. People without one
+//! keep earning; their points go on chain once they link one.
+//! Orvyn builds a Merkle tree of the cumulative totals, and the operator posts its root. Wallets claim
 //! with their proof (their own transaction), and once a day the operator pushes totals for wallets
 //! that haven't claimed for a while. Both carry cumulative totals, so the contract never credits
 //! twice. Rewards are read from the contract; perk and merch redemptions are orders Orvyn delivers.
@@ -69,15 +70,10 @@ pub fn verify(root: B256, leaf: B256, proof: &[B256]) -> bool {
 // ---------- allocation ----------
 
 /// The wallet an account's points go to on chain.
-async fn wallet_for(account: &str) -> Result<Option<String>> {
-    let q = format!("select m.wallet from points_members m where {} = $1 order by m.joined_at limit 1", crate::points::wallet_sql("m.wallet"));
-    if let Some(w) = sqlx::query_scalar::<_, String>(&q).bind(account).fetch_optional(db()).await? {
-        return Ok(Some(w));
-    }
-    if let Some(w) = sqlx::query_scalar::<_, String>("select lower(wallet) from agent_id_links where holder = $1").bind(format!("user:{account}")).fetch_optional(db()).await? {
-        return Ok(Some(w));
-    }
-    Ok(evm::is_address(account).then(|| account.to_lowercase()))
+pub async fn wallet_for(account: &str) -> Result<Option<String>> {
+    // Only the wallet holding the person's Binance Agent ID (.ai) claims and redeems their points (and
+    // their agent's). No Agent ID linked yet: the points wait, off chain, until there is one.
+    Ok(sqlx::query_scalar::<_, String>("select lower(wallet) from agent_id_links where holder = $1 and label not like '%.eth' and label not like '%.bnb'").bind(format!("user:{account}")).fetch_optional(db()).await?)
 }
 
 /// Make a new epoch if it's time and something changed. Returns its number.

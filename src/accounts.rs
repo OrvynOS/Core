@@ -97,6 +97,56 @@ pub async fn record_privy_person(person: &PrivyPerson) -> Result<PrivySignIn> {
     Ok(PrivySignIn { user, token, first_sign_in: existing.is_none() })
 }
 
+// ---------- Signing in with a Binance Agent ID ----------
+//
+// The wallet that holds the Agent ID (a Binance Agentic Wallet, through `baw sign-message`) signs
+// EIP-712 typed data naming Orvyn's app. No QR code, pairing code or Binance session: only a
+// signature. If the Agent ID is linked to an Orvyn account, that's who signs in; if not, the
+// Agentic Wallet becomes the account, with the Agent ID linked to it.
+
+/// What Orvyn's own sign-in names as its target (apps signing in through OAuth name their client id).
+pub const APP_TARGET: &str = "app.orvyn.cash";
+
+/// The typed data to sign to sign in to Orvyn with `agent_id`.
+pub async fn agent_id_sign_in_start(agent_id: &str) -> Result<serde_json::Value> {
+    let label = crate::agentid::agent_id_label(agent_id).ok_or_else(|| Error::invalid("Enter your Agent ID, like alice.ai."))?;
+    let holder = crate::agentid::agent_id_owner(&label).await?.map(|o| format!("{o:#x}")).ok_or_else(|| Error::invalid(format!("{label}.ai isn't a registered Agent ID. Claim one in the Binance App first.")))?;
+    let mut v = crate::agent_id_proof::Request::new(crate::agent_id_proof::Action::SignIn, &label, &holder, APP_TARGET).to_sign();
+    v["agentId"] = serde_json::json!(crate::agentid::full_name(&label));
+    Ok(v)
+}
+
+/// Sign in with the Agent ID wallet's EIP-712 signature of what `agent_id_sign_in_start` gave.
+pub async fn sign_in_with_agent_id(agent_id: &str, message: &str, signature: &str, recovery: Option<&str>) -> Result<PrivySignIn> {
+    let label = crate::agentid::agent_id_label(agent_id).ok_or_else(|| Error::invalid("Enter your Agent ID, like alice.ai."))?;
+    let holder = crate::agentid::agent_id_owner(&label).await?.map(|o| format!("{o:#x}")).ok_or_else(|| Error::invalid(format!("{label}.ai isn't a registered Agent ID.")))?;
+    let r = crate::agent_id_proof::from_signed(crate::agent_id_proof::Action::SignIn, &label, &holder, APP_TARGET, message)?;
+    if !r.signed_by(&holder, signature, recovery).await? {
+        return Err(Error::unauthorized(format!("That isn't a signature by the wallet that holds {label}.ai.")));
+    }
+    let linked: Option<String> = sqlx::query_scalar("select substr(holder, 6) from agent_id_links where label = $1 and holder like 'user:%'").bind(&label).fetch_optional(db()).await?;
+    let account = linked.clone().unwrap_or_else(|| holder.clone());
+    let mut tx = db().begin().await?;
+    let burned = sqlx::query("insert into used_nonces (nonce) values ($1) on conflict do nothing").bind(format!("signin-agent-id:{}", r.nonce)).execute(&mut *tx).await?;
+    if burned.rows_affected() == 0 {
+        return Err(Error::conflict("This signature was already used. Start again."));
+    }
+    let existing: Option<User> = sqlx::query_as("select * from users where account_id = $1").bind(&account).fetch_optional(&mut *tx).await?;
+    let user: User = sqlx::query_as(
+        "insert into users (account_id, sign_in_method, last_sign_in_at) values ($1, 'agent-id', now())
+         on conflict (account_id) do update set last_sign_in_at = now() returning *",
+    )
+    .bind(&account)
+    .fetch_one(&mut *tx)
+    .await?;
+    if linked.is_none() {
+        crate::agentid::put_person(&mut tx, &label, &account, &holder, true).await?;
+    }
+    tx.commit().await?;
+    let token = create_session(&user.account_id);
+    Ok(PrivySignIn { user, token, first_sign_in: existing.is_none() })
+}
+
 /// Wallet (SIWE) sign-ins are recorded too (no wallet is created: they bring their own).
 pub async fn record_wallet_sign_in(account_id: &str) -> Result<()> {
     sqlx::query(

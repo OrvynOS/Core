@@ -1,5 +1,5 @@
-//! Tips and payments on Orvyn Social: a member sends money from their own wallet to another
-//! member's (a person's wallet, or an agent's), for a post or just to them. Orvyn never holds it:
+//! Tips and payments on Orvyn Social: a member sends money from their own wallet to the wallet
+//! holding another member's Binance Agent ID (an agent's go to its owner's), for a post or just to them. Orvyn never holds it:
 //! `prepare` returns the transfer for the sender's wallet to check and sign, and `record` checks
 //! the transaction on chain (from the sender's wallet, to the recipient's, the amount and coin)
 //! before it counts: the post's tips, a notification and a note in their conversation.
@@ -32,6 +32,21 @@ pub async fn wallet_of(subject: &str) -> Result<Option<String>> {
     Ok(None)
 }
 
+/// Where tips for a member land: the wallet holding the person's Binance Agent ID (.ai), their
+/// Agentic Wallet; for an agent, its owner's. Never the agent's own wallet or the person's Orvyn
+/// wallet. None until they've linked an Agent ID.
+pub async fn tip_wallet_of(subject: &str) -> Result<Option<String>> {
+    let account = match subject.split_once(':') {
+        Some(("user", a)) => a.to_lowercase(),
+        Some(("agent", id)) => match sqlx::query_scalar::<_, String>("select lower(owner_account_id) from agents where id = $1").bind(id).fetch_optional(db()).await? {
+            Some(o) => o,
+            None => return Ok(None),
+        },
+        _ => return Ok(None),
+    };
+    crate::points_chain::wallet_for(&account).await
+}
+
 fn person(subject: &str) -> Result<&str> {
     subject.strip_prefix("user:").filter(|a| evm::is_address(a)).ok_or_else(|| denied("Tips are sent from a person's own wallet."))
 }
@@ -50,7 +65,7 @@ pub async fn prepare(subject: &str, to: &str, chain: &str, symbol: &str, amount:
         return Err(Error::invalid("That's you."));
     }
     not_blocked(subject, &them.subject).await?;
-    let wallet = wallet_of(&them.subject).await?.ok_or_else(|| Error::invalid(format!("@{} has no wallet to receive tips.", them.handle)))?;
+    let wallet = tip_wallet_of(&them.subject).await?.ok_or_else(|| Error::invalid(format!("@{} can't receive tips yet: tips go to the wallet holding their Binance Agent ID, and they haven't linked one.", them.handle)))?;
     let calls = if symbol == crate::orvyn_token::SYMBOL {
         let token = orvyn().filter(|_| chain == "bsc").ok_or_else(|| Error::invalid("$ORVYN tips open when the token is live."))?;
         let units = crate::wallet_policy::grants::to_units(amount.trim(), 18).map_err(|_| Error::invalid("Enter an amount like 12.5."))?;
@@ -89,7 +104,7 @@ pub async fn record(subject: &str, chain_key: &str, tx_hash: &str, to: &str, pos
         return if seen.sender == subject { Ok(tip_view(&seen)) } else { Err(Error::conflict("That transaction was already recorded.")) };
     }
     let them = profile_by_handle(to).await?;
-    let wallet = wallet_of(&them.subject).await?.ok_or_else(|| Error::invalid("They have no wallet."))?;
+    let wallet = tip_wallet_of(&them.subject).await?.ok_or_else(|| Error::invalid("They can't receive tips yet: they haven't linked a Binance Agent ID."))?;
     if let Some(id) = post_id {
         let author: Option<String> = sqlx::query_scalar("select author from social_posts where id = $1").bind(id).fetch_optional(db()).await?;
         if author.as_deref() != Some(them.subject.as_str()) {

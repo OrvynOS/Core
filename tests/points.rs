@@ -30,18 +30,18 @@ async fn points_for_activity_joins_and_referrals() {
         .await
         .unwrap();
 
-    // 12 posts today, half by Ann, half by her agent: 10 count (the daily limit), all for Ann
+    // 12 posts today, half by Ann, half by her agent: none earn yet (a post earns from its engagement, a day later)
     for i in 0..12 {
         let author = if i % 2 == 0 { format!("user:{ann}") } else { "agent:bot".to_string() };
         sqlx::query("insert into social_posts (author, text) values ($1, $2)").bind(author).bind(format!("post {i}")).execute(db).await.unwrap();
     }
     points::award().await.unwrap();
     let total = async |a: &str| points::summary(a).await.unwrap()["total"].as_i64().unwrap();
-    // 10 posts × 2, and hosting her agent: 50
-    assert_eq!(total(&ann).await, 10 * 2 + 50);
+    // hosting her agent: 50
+    assert_eq!(total(&ann).await, 50);
     // nothing counts twice
     assert_eq!(points::award().await.unwrap(), 0);
-    assert_eq!(total(&ann).await, 70);
+    assert_eq!(total(&ann).await, 50);
 
     // referrals: once, not yourself, not back
     assert_eq!(points::set_referrer(&bob, "nobody.ai").await.unwrap_err().status(), 400, "a code that isn't anyone");
@@ -54,7 +54,7 @@ async fn points_for_activity_joins_and_referrals() {
     // Ann's Agent ID: 50; her Agentic Wallet joins on chain: 100, credited to her account
     sqlx::query("insert into points_members (wallet, tx, block) values ($1, '0x1', 1)").bind(&agentic).execute(db).await.unwrap();
     points::award().await.unwrap();
-    assert_eq!(total(&ann).await, 70 + 50 + 100);
+    assert_eq!(total(&ann).await, 50 + 50 + 100);
     let s = points::summary(&ann).await.unwrap();
     assert_eq!((s["chain"]["joined"].clone(), s["referral"]["code"].clone(), s["referral"]["referred"].clone()), (json!(true), json!("ann.ai"), json!(1)));
     assert!(s["referral"]["link"].as_str().unwrap().ends_with("?ref=ann.ai"));
@@ -62,25 +62,25 @@ async fn points_for_activity_joins_and_referrals() {
     // Bob's referral pays only once he has an Agent ID linked AND has joined
     sqlx::query("insert into agent_id_links (label, holder, wallet, agentic) values ('bob', $1, $2, true)").bind(format!("user:{bob}")).bind(acct(0xbb)).execute(db).await.unwrap();
     points::award().await.unwrap();
-    assert_eq!(total(&ann).await, 220, "not yet: Bob hasn't joined");
+    assert_eq!(total(&ann).await, 200, "not yet: Bob hasn't joined");
     sqlx::query("insert into points_members (wallet, referrer_wallet, tx, block) values ($1, $2, '0x2', 2)").bind(acct(0xbb)).bind(&agentic).execute(db).await.unwrap();
     points::award().await.unwrap();
     let rows: Vec<(String, i32, String)> = sqlx::query_as("select kind, points, ref from points_ledger where account = $1 order by id").bind(&ann).fetch_all(db).await.unwrap();
-    assert_eq!(total(&ann).await, 220 + 200, "the bonus, once: {rows:?}");
+    assert_eq!(total(&ann).await, 200 + 200, "the bonus, once: {rows:?}");
     points::award().await.unwrap();
-    assert_eq!(total(&ann).await, 420);
+    assert_eq!(total(&ann).await, 400);
     assert_eq!(total(&bob).await, 50 + 100);
 
     // a daily check-in, once a day
     let day = chrono::Utc::now().timestamp() / 86_400;
     sqlx::query("insert into points_checkins (wallet, day, tx) values ($1, $2, '0x3')").bind(&agentic).bind(day).execute(db).await.unwrap();
     points::award().await.unwrap();
-    assert_eq!(total(&ann).await, 430);
+    assert_eq!(total(&ann).await, 410);
     assert_eq!(points::summary(&ann).await.unwrap()["chain"]["checkedInToday"], true);
 
     // the leaderboard names people by their Orvyn ID
     let top = points::leaderboard(10).await.unwrap();
-    assert_eq!((top["top"][0]["name"].clone(), top["top"][0]["points"].clone(), top["members"].clone()), (json!("ann.ai"), json!(430), json!(2)));
+    assert_eq!((top["top"][0]["name"].clone(), top["top"][0]["points"].clone(), top["members"].clone()), (json!("ann.ai"), json!(410), json!(2)));
     assert_eq!(points::rules().as_array().unwrap().len(), points::RULES.len());
 }
 
@@ -116,9 +116,9 @@ async fn allocation_names_wallets_and_proves_totals() {
     let epoch = orvyn_core::points_chain::allocate().await.unwrap();
     assert!(epoch.is_some());
     let epoch = epoch.unwrap();
-    // Ann's points go to her Agent ID's wallet; Bob's to his own address
+    // Ann's points go to her Agent ID's wallet; Bob has no Agent ID, so his wait off chain
     let rows: Vec<(String, String, i64, Vec<String>)> = sqlx::query_as("select wallet, account, total, proof from points_allocations where epoch = $1 and wallet = any($2) order by wallet").bind(epoch).bind(vec![agentic.to_string(), bob.to_string()]).fetch_all(db).await.unwrap();
-    assert_eq!(rows.iter().map(|r| (r.0.as_str(), r.2)).collect::<Vec<_>>(), [(agentic, 52), (bob, 2)]);
+    assert_eq!(rows.iter().map(|r| (r.0.as_str(), r.2)).collect::<Vec<_>>(), [(agentic, 52)]);
     let root: alloy::primitives::B256 = sqlx::query_scalar::<_, String>("select root from points_epochs where epoch = $1").bind(epoch).fetch_one(db).await.unwrap().parse().unwrap();
     for (w, _, t, p) in &rows {
         let proof: Vec<_> = p.iter().map(|h| h.parse().unwrap()).collect();

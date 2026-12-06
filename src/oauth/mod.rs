@@ -459,7 +459,7 @@ pub async fn claims_for(subject: &str, scope: &[String]) -> OResult<Map<String, 
         }
         if has("agent") {
             let link = crate::agentid::link_of(account).await?;
-            out.insert("agent_id_name".into(), json!(link.as_ref().filter(|l| !crate::ens::is_name(&l.label)).map(|l| crate::agentid::full_name(&l.label))));
+            out.insert("agent_id_name".into(), json!(link.as_ref().filter(|l| !crate::agentid::is_domain(&l.label)).map(|l| crate::agentid::full_name(&l.label))));
         }
         return Ok(out);
     }
