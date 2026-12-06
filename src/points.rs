@@ -426,15 +426,20 @@ pub(crate) fn call_json(to: Address, data: Vec<u8>, from: Option<&str>) -> Value
 
 fn call(to: Address, data: Vec<u8>, from: Option<&str>) -> Value {
     let hex = format!("0x{}", hex::encode(&data));
-    let from = from.unwrap_or("<your Agentic Wallet address>");
+    // Binance checks --from is the wallet's own address: give both addresses checksummed (EIP-55),
+    // as `baw wallet address` shows them.
+    let to = to.to_checksum(None);
+    let from = from.and_then(|f| f.trim().parse::<Address>().ok()).map(|a| a.to_checksum(None));
+    let from_arg = from.clone().unwrap_or_else(|| "<your Agentic Wallet's BNB Chain address, from baw wallet address>".into());
     json!({
-        "to": format!("{to:#x}"),
+        "to": to,
+        "from": from,
         "data": hex,
         "value": "0",
         "chainId": 56,
         "agenticWallet": {
-            "needs": "Developer Mode on in the Binance App (Agentic Wallet > Settings > Developer Mode). It's a contract call that moves nothing; only gas is paid.",
-            "preview": format!("baw contract-call preview --binanceChainId 56 --from {from} --to {to:#x} --value 0 --inputData {hex} --json"),
+            "needs": "Developer Mode on in the Binance App (Agentic Wallet > Settings > Developer Mode). It's a contract call that moves nothing; only gas is paid. --from must be the Agentic Wallet that holds the Agent ID (check with baw wallet address --json).",
+            "preview": format!("baw contract-call preview --binanceChainId 56 --from {from_arg} --to {to} --value 0 --inputData {hex} --json"),
             "execute": "baw contract-call execute --requestId <requestId from preview> --json",
         },
     })

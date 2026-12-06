@@ -95,7 +95,9 @@ impl Request {
     /// How to sign it: the typed data, and the same for Binance's Agentic Wallet (`baw`).
     pub fn to_sign(&self) -> Value {
         let typed = self.typed_data();
-        let rpc = json!({ "method": "eth_signTypedData_v4", "params": [self.holder, typed] });
+        // Binance checks params[0] is the wallet's own address: checksummed (EIP-55), as baw shows it
+        let signer = self.holder.parse::<alloy::primitives::Address>().map(|a| a.to_checksum(None)).unwrap_or_else(|_| self.holder.clone());
+        let rpc = json!({ "method": "eth_signTypedData_v4", "params": [signer, typed] });
         json!({
             "signer": self.holder,
             "typedData": typed,
