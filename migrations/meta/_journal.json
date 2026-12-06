@@ -253,6 +253,13 @@
       "when": 1796350000000,
       "tag": "0035_agent_id_eip712",
       "breakpoints": true
+    },
+    {
+      "idx": 36,
+      "version": "7",
+      "when": 1796360000000,
+      "tag": "0036_points",
+      "breakpoints": true
     }
   ]
 }

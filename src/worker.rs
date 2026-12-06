@@ -238,6 +238,8 @@ pub fn start_worker(options: WorkerOptions) -> Worker {
         }));
         // Vyn: reminders and daily check-ins that are due.
         handles.push(every(Duration::from_secs(30), "vyn routines", stopping.clone(), || Box::pin(async { crate::vyn::run_due_routines().await.map(drop) })));
+        // Orvyn Points: read joins and check-ins on BNB Chain, then award what's new.
+        handles.push(every(Duration::from_secs(120), "points", stopping.clone(), || Box::pin(crate::points::sweep())));
     }
     Worker { tasks, stopping, active, handles }
 }

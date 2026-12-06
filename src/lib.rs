@@ -49,6 +49,8 @@ pub mod market;
 pub mod orvyn_id;
 pub mod orvyn_token;
 pub mod orvynpay;
+pub mod points;
+pub mod points_chain;
 pub mod portfolio;
 pub mod price;
 pub mod privy;

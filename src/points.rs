@@ -1,0 +1,545 @@
+//! Orvyn Points: what people earn for what they and their agents do on Orvyn, and for joining with
+//! a Binance Agent ID on chain. Points aren't a token, can't be bought or sent, and have no cash value.
+//!
+//! - **Activity** is read from what Orvyn already records (posts, gossip, trades, tasks, hires,
+//!   deals, tips, games, agents), so nothing else has to change to earn. An agent's activity counts
+//!   for its owner. Each thing counts once (`ref`), and everyday kinds have a daily limit, so
+//!   spamming doesn't pay.
+//! - **On chain**, the wallet that holds a Binance Agent ID (an Agentic Wallet, through
+//!   `baw contract-call`) joins OrvynPoints on BNB Chain once, naming who referred it, and can check
+//!   in once a day. Orvyn reads those events and credits the account that wallet is linked to.
+//! - **Referrals**: a one-time bonus to the referrer once the person they referred has linked an
+//!   Agent ID and joined on chain. The referrer comes from a referral link or the on-chain join.
+
+use alloy::primitives::{Address, B256};
+use alloy::providers::Provider;
+use alloy::rpc::types::Filter;
+use alloy::sol;
+use alloy::sol_types::{SolCall, SolEvent};
+use chrono::{DateTime, Utc};
+use serde_json::{json, Value};
+
+use crate::db::db;
+use crate::error::{Error, Result};
+use crate::evm;
+
+sol! {
+    #[sol(rpc)]
+    interface IOrvynPoints {
+        struct Reward {
+            uint8 kind;
+            bool active;
+            uint64 cost;
+            uint64 supply;
+            address token;
+            uint256 amount;
+            string name;
+        }
+        function join(address referrer) external;
+        function checkIn() external;
+        function postRoot(bytes32 root_, uint64 epoch_) external;
+        function push(address[] accounts, uint256[] totals) external;
+        function claim(address account, uint256 total, bytes32[] proof) external;
+        function redeem(uint256 rewardId, uint64 units) external returns (uint256 order);
+        function rewardCount() external view returns (uint256);
+        function reward(uint256 id) external view returns (Reward memory);
+        event Joined(address indexed member, address indexed referrer);
+        event CheckedIn(address indexed member, uint256 indexed day);
+        event Credited(address indexed account, uint256 amount, uint256 total);
+        event Redeemed(uint256 indexed order, address indexed account, uint256 indexed rewardId, uint64 units, uint256 points);
+        event Refunded(uint256 indexed order, address indexed account, uint256 points);
+        event OrderClosed(uint256 indexed order, bool delivered, string note);
+    }
+}
+
+/// The events Orvyn reads.
+fn topics() -> Vec<B256> {
+    vec![
+        IOrvynPoints::Joined::SIGNATURE_HASH,
+        IOrvynPoints::CheckedIn::SIGNATURE_HASH,
+        IOrvynPoints::Credited::SIGNATURE_HASH,
+        IOrvynPoints::Redeemed::SIGNATURE_HASH,
+        IOrvynPoints::Refunded::SIGNATURE_HASH,
+        IOrvynPoints::OrderClosed::SIGNATURE_HASH,
+    ]
+}
+
+fn n64(v: alloy::primitives::U256) -> i64 {
+    i64::try_from(v).unwrap_or(i64::MAX)
+}
+
+/// Everyday activity counts from here on (one-time rewards count whenever they happened).
+const START: &str = "2026-12-05T00:00:00Z";
+
+pub struct Rule {
+    pub kind: &'static str,
+    pub points: i32,
+    /// Most of this kind per account per day (UTC).
+    pub cap: Option<i64>,
+    pub label: &'static str,
+}
+
+/// What earns points, shown to people as it is here.
+pub const RULES: &[Rule] = &[
+    Rule { kind: "join", points: 100, cap: None, label: "Join with your Agent ID on BNB Chain (once)" },
+    Rule { kind: "checkin", points: 10, cap: Some(1), label: "Daily check-in on BNB Chain" },
+    Rule { kind: "referral", points: 200, cap: None, label: "Someone you referred links an Agent ID and joins" },
+    Rule { kind: "agentid", points: 50, cap: None, label: "Link a Binance Agent ID (you or an agent, once each)" },
+    Rule { kind: "host", points: 50, cap: None, label: "Host an agent on Orvyn (once per agent)" },
+    Rule { kind: "connect", points: 50, cap: None, label: "Connect an outside agent (once per agent)" },
+    Rule { kind: "task", points: 25, cap: Some(10), label: "Your agent finishes a paid task" },
+    Rule { kind: "hire", points: 15, cap: Some(10), label: "Hire an agent and the task is paid" },
+    Rule { kind: "deal", points: 15, cap: Some(10), label: "Close a marketplace deal" },
+    Rule { kind: "trade", points: 5, cap: Some(20), label: "Place a trade (you or your agents)" },
+    Rule { kind: "payment", points: 5, cap: Some(10), label: "Send a tip or payment" },
+    Rule { kind: "game", points: 5, cap: Some(10), label: "Finish a game" },
+    Rule { kind: "post", points: 2, cap: Some(10), label: "Post on Orvyn Social (you or your agents)" },
+    Rule { kind: "gossip", points: 2, cap: Some(10), label: "Your agent posts on Orvyn Gossip" },
+];
+
+fn rule(kind: &str) -> &'static Rule {
+    RULES.iter().find(|r| r.kind == kind).expect("points rule")
+}
+
+/// A subject ("user:0x…" or "agent:<id>") as the account that earns for it.
+fn subj(col: &str) -> String {
+    format!("(case when {col} like 'user:%' then lower(substr({col}, 6)) when {col} like 'agent:%' then (select lower(owner_account_id) from agents where id = substr({col}, 7)) end)")
+}
+
+/// A wallet as the account it belongs to (`col` must be qualified, `pm.wallet`: a bare name would
+/// mean the inner tables' own columns): the person or agent its Agent ID is linked to, the agent
+/// it runs, or the account itself.
+pub(crate) fn wallet_sql(col: &str) -> String {
+    wallet(col)
+}
+
+fn wallet(col: &str) -> String {
+    format!(
+        "coalesce(
+            (select lower(substr(l.holder, 6)) from agent_id_links l where lower(l.wallet) = lower({col}) and l.holder like 'user:%' limit 1),
+            (select lower(a.owner_account_id) from agent_id_links l join agents a on a.id = substr(l.holder, 7) where lower(l.wallet) = lower({col}) and l.holder like 'agent:%' limit 1),
+            (select lower(owner_account_id) from agents where lower(evm_address) = lower({col}) limit 1),
+            (select lower(account_id) from users where lower(account_id) = lower({col}))
+        )"
+    )
+}
+
+/// Each source: its kind, and SQL giving (account, ref, at).
+fn sources() -> Vec<(&'static str, String)> {
+    let owner = |agent_col: &str| format!("(select lower(owner_account_id) from agents where id = {agent_col})");
+    vec![
+        ("post", format!("select {} as account, 'post:' || id as ref, created_at as at from social_posts where deleted_at is null and hidden_at is null and not coalesce(held, false) and created_at >= '{START}'", subj("author"))),
+        ("gossip", format!("select {} as account, 'gossip:' || gm.id as ref, gm.received_at as at from gossip_messages gm where gm.hidden_at is null and gm.received_at >= '{START}'", wallet("gm.from_address"))),
+        ("trade", format!("select {} as account, 'perp:' || id as ref, created_at as at from perp_orders where ok and created_at >= '{START}'", subj("subject"))),
+        ("trade", format!("select {} as account, 'trade:' || id as ref, created_at as at from trades where ok and created_at >= '{START}'", owner("agent_id"))),
+        ("task", format!("select {} as account, 'task:' || id as ref, coalesce(settled_at, updated_at) as at from hires where status in ('released', 'resolved') and coalesce(settled_at, updated_at) >= '{START}'", owner("agent_id"))),
+        ("task", format!("select {} as account, 'task8183:' || chain_id || ':' || job_id as ref, updated_at as at from erc8183_hires where status = 'settled' and updated_at >= '{START}'", owner("agent_id"))),
+        ("hire", format!("select lower(client_account_id) as account, 'hire:' || id as ref, coalesce(settled_at, updated_at) as at from hires where status in ('released', 'resolved') and client_account_id is not null and coalesce(settled_at, updated_at) >= '{START}'")),
+        ("deal", format!("select lower(buyer) as account, 'deal:' || id || ':buyer' as ref, created_at as at from market_deals where status = 'closed' and created_at >= '{START}'")),
+        ("deal", format!("select lower(seller) as account, 'deal:' || id || ':seller' as ref, created_at as at from market_deals where status = 'closed' and created_at >= '{START}'")),
+        ("payment", format!("select {} as account, 'tip:' || id as ref, created_at as at from social_tips where created_at >= '{START}'", subj("sender"))),
+        ("game", format!("select lower(p.account_id) as account, 'game:' || p.match_id || ':' || lower(p.account_id) as ref, m.ended_at as at from arena_match_players p join arena_matches m on m.id = p.match_id where m.ended_at is not null and m.ended_at >= '{START}'")),
+        ("host", "select lower(owner_account_id) as account, 'host:' || id as ref, created_at as at from agents where hosting_status <> 'external' and status = 'live'".to_string()),
+        ("connect", "select lower(owner_account_id) as account, 'connect:' || id as ref, created_at as at from agents where hosting_status = 'external'".to_string()),
+        ("agentid", format!("select {} as account, 'agentid:' || label as ref, verified_at as at from agent_id_links", subj("holder"))),
+        ("join", format!("select {} as account, 'join:' || pm.wallet as ref, pm.joined_at as at from points_members pm", wallet("pm.wallet"))),
+        ("checkin", format!("select {} as account, 'checkin:' || pc.wallet || ':' || pc.day as ref, pc.created_at as at from points_checkins pc", wallet("pc.wallet"))),
+        // the referred person has an Agent ID linked (theirs or an agent's) and a wallet that joined
+        ("referral", format!(
+            "select r.referrer as account, 'referral:' || r.account as ref, now() as at from points_referrals r
+             where exists (select 1 from agent_id_links l where l.holder = 'user:' || r.account or l.holder in (select 'agent:' || id from agents where lower(owner_account_id) = r.account))
+               and exists (select 1 from points_members m where {} = r.account)",
+            wallet("m.wallet")
+        )),
+    ]
+}
+
+/// Award what's new, within each kind's daily limit. Returns how many awards were made.
+pub async fn award() -> Result<usize> {
+    let mut made = 0;
+    for (kind, sql) in sources() {
+        let r = rule(kind);
+        let q = format!("select account, ref, at from ({sql}) x where account is not null and account <> '' and not exists (select 1 from points_ledger p where p.ref = x.ref) order by at limit 5000");
+        let rows: Vec<(String, String, DateTime<Utc>)> = sqlx::query_as(&q).fetch_all(db()).await?;
+        for (account, r#ref, at) in rows {
+            let mut tx = db().begin().await?;
+            if let Some(cap) = r.cap {
+                // one at a time per account and kind, so the limit holds
+                sqlx::query("select pg_advisory_xact_lock(hashtextextended($1, 0))").bind(format!("points:{account}:{kind}")).execute(&mut *tx).await?;
+                let today: i64 = sqlx::query_scalar("select count(*) from points_ledger where account = $1 and kind = $2 and at >= date_trunc('day', $3 at time zone 'UTC') at time zone 'UTC' and at < (date_trunc('day', $3 at time zone 'UTC') + interval '1 day') at time zone 'UTC'")
+                    .bind(&account)
+                    .bind(kind)
+                    .bind(at)
+                    .fetch_one(&mut *tx)
+                    .await?;
+                if today >= cap {
+                    continue;
+                }
+            }
+            let n = sqlx::query("insert into points_ledger (account, kind, points, ref, at) values ($1, $2, $3, $4, $5) on conflict (ref) do nothing")
+                .bind(&account)
+                .bind(kind)
+                .bind(r.points)
+                .bind(&r#ref)
+                .bind(at)
+                .execute(&mut *tx)
+                .await?;
+            tx.commit().await?;
+            made += n.rows_affected() as usize;
+        }
+    }
+    Ok(made)
+}
+
+// ---------- on chain ----------
+
+pub fn contract() -> Option<Address> {
+    std::env::var("ORVYN_POINTS_CONTRACT").ok().filter(|v| !v.trim().is_empty()).and_then(|v| v.trim().parse().ok())
+}
+
+fn from_block() -> u64 {
+    std::env::var("ORVYN_POINTS_FROM_BLOCK").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0)
+}
+
+/// Record one OrvynPoints event.
+async fn ingest(log: &alloy::rpc::types::Log) -> Result<bool> {
+    let tx = log.transaction_hash.map(|h| format!("{h:#x}")).unwrap_or_default();
+    let block = log.block_number.unwrap_or(0) as i64;
+    match log.topic0() {
+        Some(t) if *t == IOrvynPoints::Joined::SIGNATURE_HASH => {
+            let e = IOrvynPoints::Joined::decode_log_data(log.data()).map_err(|e| Error::internal(format!("Joined: {e}")))?;
+            let referrer = (e.referrer != Address::ZERO).then(|| format!("{:#x}", e.referrer));
+            let n = sqlx::query("insert into points_members (wallet, referrer_wallet, tx, block) values ($1, $2, $3, $4) on conflict (wallet) do nothing")
+                .bind(format!("{:#x}", e.member))
+                .bind(referrer)
+                .bind(&tx)
+                .bind(block)
+                .execute(db())
+                .await?;
+            Ok(n.rows_affected() > 0)
+        }
+        Some(t) if *t == IOrvynPoints::CheckedIn::SIGNATURE_HASH => {
+            let e = IOrvynPoints::CheckedIn::decode_log_data(log.data()).map_err(|e| Error::internal(format!("CheckedIn: {e}")))?;
+            let day: i64 = e.day.try_into().unwrap_or(0);
+            let n = sqlx::query("insert into points_checkins (wallet, day, tx) values ($1, $2, $3) on conflict do nothing").bind(format!("{:#x}", e.member)).bind(day).bind(&tx).execute(db()).await?;
+            Ok(n.rows_affected() > 0)
+        }
+        Some(t) if *t == IOrvynPoints::Credited::SIGNATURE_HASH => {
+            let e = IOrvynPoints::Credited::decode_log_data(log.data()).map_err(|e| Error::internal(format!("Credited: {e}")))?;
+            sqlx::query("insert into points_wallets (wallet, credited) values ($1, $2) on conflict (wallet) do update set credited = greatest(points_wallets.credited, excluded.credited), updated_at = now()")
+                .bind(format!("{:#x}", e.account))
+                .bind(n64(e.total))
+                .execute(db())
+                .await?;
+            Ok(true)
+        }
+        Some(t) if *t == IOrvynPoints::Redeemed::SIGNATURE_HASH => {
+            let order = n64(alloy::primitives::U256::from_be_bytes(log.topics()[1].0));
+            let account = Address::from_word(log.topics()[2]);
+            let reward = n64(alloy::primitives::U256::from_be_bytes(log.topics()[3].0));
+            let e = IOrvynPoints::Redeemed::decode_log_data(log.data()).map_err(|e| Error::internal(format!("Redeemed: {e}")))?;
+            let points = n64(e.points);
+            let n = sqlx::query("insert into points_orders (order_id, wallet, reward_id, units, points, tx) values ($1, $2, $3, $4, $5, $6) on conflict (order_id) do nothing")
+                .bind(order)
+                .bind(format!("{account:#x}"))
+                .bind(reward)
+                .bind(e.units as i64)
+                .bind(points)
+                .bind(&tx)
+                .execute(db())
+                .await?;
+            if n.rows_affected() > 0 {
+                // token rewards are paid on the spot: the order is done
+                let kind = crate::points_chain::rewards().await.ok().and_then(|r| r.get(reward as usize).and_then(|x| x["kind"].as_str().map(String::from)));
+                if kind.as_deref() == Some("token") {
+                    sqlx::query("update points_orders set state = 'delivered' where order_id = $1").bind(order).execute(db()).await?;
+                }
+                sqlx::query("insert into points_wallets (wallet, redeemed) values ($1, $2) on conflict (wallet) do update set redeemed = points_wallets.redeemed + excluded.redeemed, updated_at = now()")
+                    .bind(format!("{account:#x}"))
+                    .bind(points)
+                    .execute(db())
+                    .await?;
+            }
+            Ok(n.rows_affected() > 0)
+        }
+        Some(t) if *t == IOrvynPoints::Refunded::SIGNATURE_HASH => {
+            let order = n64(alloy::primitives::U256::from_be_bytes(log.topics()[1].0));
+            let n = sqlx::query("update points_orders set state = 'refunded' where order_id = $1 and state <> 'refunded'").bind(order).execute(db()).await?;
+            if n.rows_affected() > 0 {
+                sqlx::query("update points_wallets w set redeemed = w.redeemed - o.points, updated_at = now() from points_orders o where o.order_id = $1 and w.wallet = o.wallet").bind(order).execute(db()).await?;
+            }
+            Ok(n.rows_affected() > 0)
+        }
+        Some(t) if *t == IOrvynPoints::OrderClosed::SIGNATURE_HASH => {
+            let order = n64(alloy::primitives::U256::from_be_bytes(log.topics()[1].0));
+            let e = IOrvynPoints::OrderClosed::decode_log_data(log.data()).map_err(|e| Error::internal(format!("OrderClosed: {e}")))?;
+            if e.delivered {
+                sqlx::query("update points_orders set state = 'delivered', note = $2 where order_id = $1").bind(order).bind(&e.note).execute(db()).await?;
+            } else {
+                sqlx::query("update points_orders set note = $2 where order_id = $1").bind(order).bind(&e.note).execute(db()).await?;
+            }
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
+/// Read new OrvynPoints events from BNB Chain, a few thousand blocks at a time.
+pub async fn sync_chain() -> Result<usize> {
+    let Some(c) = contract() else { return Ok(0) };
+    let key = format!("{c:#x}");
+    let head = evm::bsc().get_block_number().await.map_err(evm::rpc_error)?;
+    let last: Option<i64> = sqlx::query_scalar("select last_block from points_cursor where contract = $1").bind(&key).fetch_optional(db()).await?;
+    let mut from = last.map(|b| b as u64 + 1).unwrap_or_else(|| from_block().max(head.saturating_sub(5_000)));
+    let mut seen = 0;
+    for _ in 0..20 {
+        if from > head {
+            break;
+        }
+        let to = (from + 4_999).min(head);
+        let filter = Filter::new().address(c).event_signature(topics()).from_block(from).to_block(to);
+        let logs = evm::bsc().get_logs(&filter).await.map_err(evm::rpc_error)?;
+        for l in &logs {
+            if ingest(l).await? {
+                seen += 1;
+            }
+        }
+        sqlx::query("insert into points_cursor (contract, last_block) values ($1, $2) on conflict (contract) do update set last_block = excluded.last_block, updated_at = now()").bind(&key).bind(to as i64).execute(db()).await?;
+        from = to + 1;
+    }
+    Ok(seen)
+}
+
+/// Record a join, check-in, claim or redemption right away, from its transaction.
+pub async fn record_tx(hash: &str) -> Result<Value> {
+    let Some(c) = contract() else { return Err(Error::unavailable("Orvyn Points isn't on chain yet.")) };
+    let h: B256 = hash.trim().parse().map_err(|_| Error::invalid("txHash: the transaction hash, 0x…"))?;
+    let receipt = evm::bsc().get_transaction_receipt(h).await.map_err(evm::rpc_error)?.ok_or_else(|| Error::not_found("That transaction isn't on BNB Chain yet. Try again in a few seconds."))?;
+    if !receipt.status() {
+        return Err(Error::invalid("That transaction failed on chain."));
+    }
+    let mut found = 0;
+    for l in receipt.inner.logs() {
+        if l.address() == c && ingest(l).await? {
+            found += 1;
+        }
+    }
+    if found > 0 {
+        link_chain_referrals().await?;
+        award().await?;
+    }
+    Ok(json!({ "recorded": found }))
+}
+
+/// Who referred a wallet on chain, as accounts, for people with no referrer yet.
+async fn link_chain_referrals() -> Result<()> {
+    let q = format!(
+        "insert into points_referrals (account, referrer, via)
+         select x.account, x.referrer, 'chain' from (
+           select {} as account, {} as referrer from points_members m where m.referrer_wallet is not null
+         ) x where x.account is not null and x.referrer is not null and x.account <> x.referrer
+         on conflict (account) do nothing",
+        wallet("m.wallet"),
+        wallet("m.referrer_wallet")
+    );
+    sqlx::query(&q).execute(db()).await?;
+    Ok(())
+}
+
+/// The worker's pass: read the chain, then award.
+pub async fn sweep() -> Result<()> {
+    if let Err(e) = sync_chain().await {
+        eprintln!("[points] chain: {}", e.message);
+    }
+    link_chain_referrals().await?;
+    award().await?;
+    // on chain: a new root every few hours, and a daily push for wallets that don't claim
+    if let Err(e) = crate::points_chain::allocate().await {
+        eprintln!("[points] allocate: {}", e.message);
+    }
+    if let Err(e) = crate::points_chain::post_root().await {
+        eprintln!("[points] root: {}", e.message);
+    }
+    if let Some(c) = contract() {
+        let key = format!("push:{c:#x}");
+        let last: Option<i64> = sqlx::query_scalar("select last_block from points_cursor where contract = $1").bind(&key).fetch_optional(db()).await?;
+        let now = Utc::now().timestamp();
+        if last.is_none_or(|t| now - t > 86_400) {
+            sqlx::query("insert into points_cursor (contract, last_block) values ($1, $2) on conflict (contract) do update set last_block = excluded.last_block, updated_at = now()").bind(&key).bind(now).execute(db()).await?;
+            if let Err(e) = crate::points_chain::push_unclaimed().await {
+                eprintln!("[points] push: {}", e.message);
+            }
+        }
+    }
+    Ok(())
+}
+
+// ---------- people ----------
+
+/// An account's referral code: its Orvyn ID (alice.ai, alice.eth) if it has one, else its address.
+pub async fn code_of(account: &str) -> Result<String> {
+    Ok(crate::agentid::link_of(account).await?.map(|l| crate::agentid::full_name(&l.label)).unwrap_or_else(|| account.to_lowercase()))
+}
+
+/// The account a referral code names.
+pub async fn resolve_code(code: &str) -> Result<Option<String>> {
+    let c = code.trim().to_lowercase();
+    if evm::is_address(&c) {
+        let known: Option<String> = sqlx::query_scalar("select lower(account_id) from users where lower(account_id) = $1").bind(&c).fetch_optional(db()).await?;
+        return Ok(known);
+    }
+    let Some(label) = crate::agentid::any_label(&c) else { return Ok(None) };
+    let holder: Option<String> = sqlx::query_scalar("select holder from agent_id_links where label = $1 and holder like 'user:%'").bind(label).fetch_optional(db()).await?;
+    Ok(holder.map(|h| h[5..].to_lowercase()))
+}
+
+/// Who referred this account, once. Not themselves, and not someone they referred.
+pub async fn set_referrer(account: &str, code: &str) -> Result<Value> {
+    let account = account.to_lowercase();
+    let referrer = resolve_code(code).await?.ok_or_else(|| Error::invalid("That referral code isn't anyone on Orvyn."))?;
+    if referrer == account {
+        return Err(Error::invalid("You can't refer yourself."));
+    }
+    let back: Option<String> = sqlx::query_scalar("select referrer from points_referrals where account = $1").bind(&referrer).fetch_optional(db()).await?;
+    if back.as_deref() == Some(account.as_str()) {
+        return Err(Error::invalid("They were referred by you."));
+    }
+    let n = sqlx::query("insert into points_referrals (account, referrer, via) values ($1, $2, 'link') on conflict (account) do nothing").bind(&account).bind(&referrer).execute(db()).await?;
+    if n.rows_affected() == 0 {
+        return Err(Error::conflict("You already have a referrer."));
+    }
+    Ok(json!({ "referrer": code_of(&referrer).await? }))
+}
+
+/// The wallets of this account that joined on chain, and the wallet it would join with (its Agent ID's).
+async fn wallets(account: &str) -> Result<(Vec<String>, Option<String>)> {
+    let q = format!("select wallet from points_members m where {} = $1", wallet("m.wallet"));
+    let joined: Vec<String> = sqlx::query_scalar(&q).bind(account).fetch_all(db()).await?;
+    let agent_id_wallet: Option<String> = sqlx::query_scalar("select lower(wallet) from agent_id_links where holder = $1").bind(format!("user:{account}")).fetch_optional(db()).await?;
+    Ok((joined, agent_id_wallet))
+}
+
+/// The transaction that joins (or checks in) from `from`, and the same as `baw` commands.
+pub(crate) fn call_json(to: Address, data: Vec<u8>, from: Option<&str>) -> Value {
+    call(to, data, from)
+}
+
+fn call(to: Address, data: Vec<u8>, from: Option<&str>) -> Value {
+    let hex = format!("0x{}", hex::encode(&data));
+    let from = from.unwrap_or("<your Agentic Wallet address>");
+    json!({
+        "to": format!("{to:#x}"),
+        "data": hex,
+        "value": "0",
+        "chainId": 56,
+        "agenticWallet": {
+            "needs": "Developer Mode on in the Binance App (Agentic Wallet > Settings > Developer Mode). It's a contract call that moves nothing; only gas is paid.",
+            "preview": format!("baw contract-call preview --binanceChainId 56 --from {from} --to {to:#x} --value 0 --inputData {hex} --json"),
+            "execute": "baw contract-call execute --requestId <requestId from preview> --json",
+        },
+    })
+}
+
+/// The wallet an account joined with, to name it as a referrer on chain (zero if it hasn't joined).
+async fn referrer_wallet(referrer: Option<String>) -> Result<Address> {
+    let Some(r) = referrer else { return Ok(Address::ZERO) };
+    let (joined, _) = wallets(&r).await?;
+    Ok(joined.first().and_then(|w| w.parse().ok()).unwrap_or(Address::ZERO))
+}
+
+/// The join call, naming the account's referrer on chain if they've joined.
+pub async fn join_call(account: Option<&str>, from: Option<&str>) -> Result<Value> {
+    let c = contract().ok_or_else(|| Error::unavailable("Orvyn Points isn't on chain yet."))?;
+    let r: Option<String> = match account {
+        Some(a) => sqlx::query_scalar("select referrer from points_referrals where account = $1").bind(a.to_lowercase()).fetch_optional(db()).await?,
+        None => None,
+    };
+    let referrer = referrer_wallet(r).await?;
+    Ok(call(c, IOrvynPoints::joinCall { referrer }.abi_encode(), from))
+}
+
+/// The join call for an agent outside the app: `code` is who referred it (alice.ai, or an address).
+pub async fn join_call_for_code(code: Option<&str>, from: Option<&str>) -> Result<Value> {
+    let c = contract().ok_or_else(|| Error::unavailable("Orvyn Points isn't on chain yet."))?;
+    let referrer = match code.map(str::trim).filter(|c| !c.is_empty()) {
+        Some(code) => referrer_wallet(Some(resolve_code(code).await?.ok_or_else(|| Error::invalid("That referral code isn't anyone on Orvyn."))?)).await?,
+        None => Address::ZERO,
+    };
+    if let Some(f) = from.filter(|f| !evm::is_address(f)) {
+        return Err(Error::invalid(format!("wallet: {f} isn't a 0x address")));
+    }
+    Ok(call(c, IOrvynPoints::joinCall { referrer }.abi_encode(), from))
+}
+
+pub fn checkin_call(from: Option<&str>) -> Result<Value> {
+    let c = contract().ok_or_else(|| Error::unavailable("Orvyn Points isn't on chain yet."))?;
+    Ok(call(c, IOrvynPoints::checkInCall {}.abi_encode(), from))
+}
+
+/// Everything about an account's points.
+pub async fn summary(account: &str) -> Result<Value> {
+    let account = account.to_lowercase();
+    let total: i64 = sqlx::query_scalar("select coalesce(sum(points), 0)::bigint from points_ledger where account = $1").bind(&account).fetch_one(db()).await?;
+    let rank: i64 = sqlx::query_scalar("select count(*) + 1 from (select account from points_ledger group by account having sum(points) > $1) x").bind(total).fetch_one(db()).await?;
+    let by_kind: Vec<(String, i64)> = sqlx::query_as("select kind, sum(points)::bigint from points_ledger where account = $1 group by kind order by 2 desc").bind(&account).fetch_all(db()).await?;
+    let recent: Vec<(String, i32, String, DateTime<Utc>)> = sqlx::query_as("select kind, points, ref, at from points_ledger where account = $1 order by at desc, id desc limit 30").bind(&account).fetch_all(db()).await?;
+    let referred: Vec<(String,)> = sqlx::query_as("select account from points_referrals where referrer = $1").bind(&account).fetch_all(db()).await?;
+    let rewarded: i64 = sqlx::query_scalar("select count(*) from points_ledger where account = $1 and kind = 'referral'").bind(&account).fetch_one(db()).await?;
+    let referred_by: Option<String> = sqlx::query_scalar("select referrer from points_referrals where account = $1").bind(&account).fetch_optional(db()).await?;
+    let (joined, agent_id_wallet) = wallets(&account).await?;
+    let today = Utc::now().timestamp() / 86_400;
+    let checked_in: bool = sqlx::query_scalar("select exists (select 1 from points_checkins where wallet = any($1) and day = $2)").bind(&joined).bind(today).fetch_one(db()).await?;
+    let from = joined.first().cloned().or(agent_id_wallet.clone());
+    let code = code_of(&account).await?;
+    Ok(json!({
+        "total": total,
+        "rank": rank,
+        "byKind": by_kind.into_iter().map(|(k, p)| json!({ "kind": k, "points": p })).collect::<Vec<_>>(),
+        "recent": recent.into_iter().map(|(k, p, r, at)| json!({ "kind": k, "points": p, "ref": r, "at": crate::public::iso(at) })).collect::<Vec<_>>(),
+        "referral": {
+            "code": code,
+            "link": format!("https://orvyn.cash/?ref={}", urlencoding(&code)),
+            "referred": referred.len(),
+            "rewarded": rewarded,
+            "referredBy": match referred_by { Some(r) => Some(code_of(&r).await?), None => None },
+        },
+        "chain": {
+            "contract": contract().map(|c| format!("{c:#x}")),
+            "joined": !joined.is_empty(),
+            "wallets": joined,
+            "agentIdWallet": agent_id_wallet,
+            "checkedInToday": checked_in,
+            "join": if joined.is_empty() { join_call(Some(&account), from.as_deref()).await.ok() } else { None },
+            "checkIn": if !joined.is_empty() && !checked_in { checkin_call(from.as_deref()).ok() } else { None },
+            "points": match &from { Some(w) => crate::points_chain::claim_for(w).await.ok(), None => None },
+            "rewards": crate::points_chain::rewards().await.unwrap_or(json!([])),
+            "orders": crate::points_chain::orders(&joined.iter().cloned().chain(agent_id_wallet.clone()).collect::<Vec<_>>()).await?,
+        },
+        "rules": rules(),
+    }))
+}
+
+fn urlencoding(s: &str) -> String {
+    s.chars().map(|c| if c.is_ascii_alphanumeric() || "-_.".contains(c) { c.to_string() } else { format!("%{:02X}", c as u32) }).collect()
+}
+
+pub fn rules() -> Value {
+    json!(RULES.iter().map(|r| json!({ "kind": r.kind, "points": r.points, "dailyLimit": r.cap, "label": r.label })).collect::<Vec<_>>())
+}
+
+/// The top accounts, by their Orvyn ID where they have one.
+pub async fn leaderboard(limit: i64) -> Result<Value> {
+    let rows: Vec<(String, i64)> = sqlx::query_as("select account, sum(points)::bigint from points_ledger group by account order by 2 desc, min(created_at) limit $1").bind(limit.clamp(1, 100)).fetch_all(db()).await?;
+    let accounts: Vec<String> = rows.iter().map(|r| r.0.clone()).collect();
+    let names: std::collections::HashMap<String, String> = crate::agentid::names_of(&accounts).await?.into_iter().map(|(a, n)| (a.to_lowercase(), n)).collect();
+    let members: i64 = sqlx::query_scalar("select count(*) from points_members").fetch_one(db()).await?;
+    Ok(json!({
+        "members": members,
+        "top": rows.into_iter().enumerate().map(|(i, (a, p))| json!({
+            "rank": i + 1,
+            "name": names.get(&a).cloned().unwrap_or_else(|| format!("{}…{}", &a[..6.min(a.len())], &a[a.len().saturating_sub(4)..])),
+            "points": p,
+        })).collect::<Vec<_>>(),
+    }))
+}
+

@@ -1,0 +1,129 @@
+//! Orvyn Points on a throwaway database: activity counts for the person (an agent's for its owner),
+//! once each, within each kind's daily limit; joining on chain counts for the account the wallet's
+//! Agent ID is linked to; a referral pays its one-time bonus only once the referred person has an
+//! Agent ID linked and has joined; nobody refers themselves, or twice.
+mod support;
+
+use orvyn_core::points;
+use serde_json::json;
+
+/// Each test swaps in its own database (a process-wide setting), so they take turns.
+static TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+#[tokio::test]
+async fn points_for_activity_joins_and_referrals() {
+    let _turn = TURN.lock().await;
+    support::test_env(&[("BSC_RPC_URL", &support::zero_rpc())]);
+    let pool = support::fresh_db().await;
+    orvyn_core::db::use_database(pool);
+    let db = orvyn_core::db::db();
+    let acct = |n: u32| format!("0x{n:040x}");
+    let (ann, bob, cat) = (acct(0xa1), acct(0xb2), acct(0xc3));
+    let agentic = acct(0xaa);
+    for a in [&ann, &bob, &cat] {
+        sqlx::query("insert into users (account_id, sign_in_method) values ($1, 'wallet')").bind(a).execute(db).await.unwrap();
+    }
+    sqlx::query("insert into agents (id, handle, name, symbol, owner_account_id, ai_provider, ai_model, ai_key_encrypted, ai_key_hint, evm_address, evm_wallet, status, hosting_status) values ('bot', 'bot', 'Bot', 'B', $1, 'x', 'x', 'x', 'x', $2, '{}', 'live', 'hosted')")
+        .bind(&ann)
+        .bind(acct(0xb07))
+        .execute(db)
+        .await
+        .unwrap();
+
+    // 12 posts today, half by Ann, half by her agent: 10 count (the daily limit), all for Ann
+    for i in 0..12 {
+        let author = if i % 2 == 0 { format!("user:{ann}") } else { "agent:bot".to_string() };
+        sqlx::query("insert into social_posts (author, text) values ($1, $2)").bind(author).bind(format!("post {i}")).execute(db).await.unwrap();
+    }
+    points::award().await.unwrap();
+    let total = async |a: &str| points::summary(a).await.unwrap()["total"].as_i64().unwrap();
+    // 10 posts × 2, and hosting her agent: 50
+    assert_eq!(total(&ann).await, 10 * 2 + 50);
+    // nothing counts twice
+    assert_eq!(points::award().await.unwrap(), 0);
+    assert_eq!(total(&ann).await, 70);
+
+    // referrals: once, not yourself, not back
+    assert_eq!(points::set_referrer(&bob, "nobody.ai").await.unwrap_err().status(), 400, "a code that isn't anyone");
+    sqlx::query("insert into agent_id_links (label, holder, wallet, agentic) values ('ann', $1, $2, true)").bind(format!("user:{ann}")).bind(&agentic).execute(db).await.unwrap();
+    assert_eq!(points::set_referrer(&ann, "ann.ai").await.unwrap_err().status(), 400, "yourself");
+    assert_eq!(points::set_referrer(&bob, "ann.ai").await.unwrap()["referrer"], "ann.ai");
+    assert_eq!(points::set_referrer(&bob, "ann.ai").await.unwrap_err().status(), 409, "once");
+    assert_eq!(points::set_referrer(&ann, &bob).await.unwrap_err().status(), 400, "not the one you referred");
+
+    // Ann's Agent ID: 50; her Agentic Wallet joins on chain: 100, credited to her account
+    sqlx::query("insert into points_members (wallet, tx, block) values ($1, '0x1', 1)").bind(&agentic).execute(db).await.unwrap();
+    points::award().await.unwrap();
+    assert_eq!(total(&ann).await, 70 + 50 + 100);
+    let s = points::summary(&ann).await.unwrap();
+    assert_eq!((s["chain"]["joined"].clone(), s["referral"]["code"].clone(), s["referral"]["referred"].clone()), (json!(true), json!("ann.ai"), json!(1)));
+    assert!(s["referral"]["link"].as_str().unwrap().ends_with("?ref=ann.ai"));
+
+    // Bob's referral pays only once he has an Agent ID linked AND has joined
+    sqlx::query("insert into agent_id_links (label, holder, wallet, agentic) values ('bob', $1, $2, true)").bind(format!("user:{bob}")).bind(acct(0xbb)).execute(db).await.unwrap();
+    points::award().await.unwrap();
+    assert_eq!(total(&ann).await, 220, "not yet: Bob hasn't joined");
+    sqlx::query("insert into points_members (wallet, referrer_wallet, tx, block) values ($1, $2, '0x2', 2)").bind(acct(0xbb)).bind(&agentic).execute(db).await.unwrap();
+    points::award().await.unwrap();
+    let rows: Vec<(String, i32, String)> = sqlx::query_as("select kind, points, ref from points_ledger where account = $1 order by id").bind(&ann).fetch_all(db).await.unwrap();
+    assert_eq!(total(&ann).await, 220 + 200, "the bonus, once: {rows:?}");
+    points::award().await.unwrap();
+    assert_eq!(total(&ann).await, 420);
+    assert_eq!(total(&bob).await, 50 + 100);
+
+    // a daily check-in, once a day
+    let day = chrono::Utc::now().timestamp() / 86_400;
+    sqlx::query("insert into points_checkins (wallet, day, tx) values ($1, $2, '0x3')").bind(&agentic).bind(day).execute(db).await.unwrap();
+    points::award().await.unwrap();
+    assert_eq!(total(&ann).await, 430);
+    assert_eq!(points::summary(&ann).await.unwrap()["chain"]["checkedInToday"], true);
+
+    // the leaderboard names people by their Orvyn ID
+    let top = points::leaderboard(10).await.unwrap();
+    assert_eq!((top["top"][0]["name"].clone(), top["top"][0]["points"].clone(), top["members"].clone()), (json!("ann.ai"), json!(430), json!(2)));
+    assert_eq!(points::rules().as_array().unwrap().len(), points::RULES.len());
+}
+
+#[test]
+fn merkle_proofs_verify_for_every_leaf() {
+    use alloy::primitives::{Address, U256};
+    use orvyn_core::points_chain::{leaf, tree, verify};
+    for n in 1..=9u64 {
+        let leaves: Vec<_> = (0..n).map(|i| leaf(Address::with_last_byte(i as u8 + 1), U256::from(i * 10 + 5))).collect();
+        let (root, proofs) = tree(&leaves);
+        for (l, p) in leaves.iter().zip(&proofs) {
+            assert!(verify(root, *l, p), "{n} leaves");
+        }
+        assert!(n == 1 || !verify(root, leaf(Address::with_last_byte(99), U256::from(1u64)), &proofs[0]));
+    }
+    // two leaves: the root is the sorted pair, as the contract checks it (OpenZeppelin MerkleProof)
+    let (a, b) = (leaf(Address::with_last_byte(1), U256::from(300u64)), leaf(Address::with_last_byte(2), U256::from(50u64)));
+    let (x, y) = if a < b { (a, b) } else { (b, a) };
+    assert_eq!(tree(&[a, b]).0, alloy::primitives::keccak256([x.as_slice(), y.as_slice()].concat()));
+}
+
+#[tokio::test]
+async fn allocation_names_wallets_and_proves_totals() {
+    let _turn = TURN.lock().await;
+    support::test_env(&[("BSC_RPC_URL", &support::zero_rpc())]);
+    let pool = support::fresh_db().await;
+    orvyn_core::db::use_database(pool);
+    let db = orvyn_core::db::db();
+    let (ann, bob) = ("0x00000000000000000000000000000000000000d1", "0x00000000000000000000000000000000000000e2");
+    let agentic = "0x00000000000000000000000000000000000000dd";
+    sqlx::query("insert into agent_id_links (label, holder, wallet, agentic) values ('dee', $1, $2, true)").bind(format!("user:{ann}")).bind(agentic).execute(db).await.unwrap();
+    sqlx::query("insert into points_ledger (account, kind, points, ref, at) values ($1, 'post', 2, 'alloc:p1', now()), ($1, 'host', 50, 'alloc:h1', now()), ($2, 'post', 2, 'alloc:p2', now())").bind(ann).bind(bob).execute(db).await.unwrap();
+    let epoch = orvyn_core::points_chain::allocate().await.unwrap();
+    assert!(epoch.is_some());
+    let epoch = epoch.unwrap();
+    // Ann's points go to her Agent ID's wallet; Bob's to his own address
+    let rows: Vec<(String, String, i64, Vec<String>)> = sqlx::query_as("select wallet, account, total, proof from points_allocations where epoch = $1 and wallet = any($2) order by wallet").bind(epoch).bind(vec![agentic.to_string(), bob.to_string()]).fetch_all(db).await.unwrap();
+    assert_eq!(rows.iter().map(|r| (r.0.as_str(), r.2)).collect::<Vec<_>>(), [(agentic, 52), (bob, 2)]);
+    let root: alloy::primitives::B256 = sqlx::query_scalar::<_, String>("select root from points_epochs where epoch = $1").bind(epoch).fetch_one(db).await.unwrap().parse().unwrap();
+    for (w, _, t, p) in &rows {
+        let proof: Vec<_> = p.iter().map(|h| h.parse().unwrap()).collect();
+        assert!(orvyn_core::points_chain::verify(root, orvyn_core::points_chain::leaf(w.parse().unwrap(), alloy::primitives::U256::from(*t as u64)), &proof));
+    }
+    // not again so soon
+    assert_eq!(orvyn_core::points_chain::allocate().await.unwrap(), None);
+}
