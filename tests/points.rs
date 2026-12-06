@@ -127,3 +127,17 @@ async fn allocation_names_wallets_and_proves_totals() {
     // not again so soon
     assert_eq!(orvyn_core::points_chain::allocate().await.unwrap(), None);
 }
+
+#[tokio::test]
+async fn joining_needs_an_agent_id_not_an_ens_name() {
+    let _turn = TURN.lock().await;
+    support::test_env(&[("BSC_RPC_URL", &support::zero_rpc())]);
+    let pool = support::fresh_db().await;
+    orvyn_core::db::use_database(pool);
+    let db = orvyn_core::db::db();
+    let eve = "0x00000000000000000000000000000000000000f1";
+    // an ENS name's wallet can't join OrvynPoints (it holds no Agent ID), so it's not offered as one
+    sqlx::query("insert into agent_id_links (label, holder, wallet, agentic) values ('eve.eth', $1, '0x00000000000000000000000000000000000000f2', false)").bind(format!("user:{eve}")).execute(db).await.unwrap();
+    let s = points::summary(eve).await.unwrap();
+    assert_eq!(s["chain"]["agentIdWallet"], serde_json::Value::Null, "{s}");
+}

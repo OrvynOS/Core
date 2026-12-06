@@ -415,7 +415,7 @@ pub async fn set_referrer(account: &str, code: &str) -> Result<Value> {
 async fn wallets(account: &str) -> Result<(Vec<String>, Option<String>)> {
     let q = format!("select wallet from points_members m where {} = $1", wallet("m.wallet"));
     let joined: Vec<String> = sqlx::query_scalar(&q).bind(account).fetch_all(db()).await?;
-    let agent_id_wallet: Option<String> = sqlx::query_scalar("select lower(wallet) from agent_id_links where holder = $1").bind(format!("user:{account}")).fetch_optional(db()).await?;
+    let agent_id_wallet: Option<String> = sqlx::query_scalar("select lower(wallet) from agent_id_links where holder = $1 and label not like '%.eth'").bind(format!("user:{account}")).fetch_optional(db()).await?;
     Ok((joined, agent_id_wallet))
 }
 
