@@ -255,7 +255,20 @@ pub(crate) fn ms_time(v: &Value) -> Option<DateTime<Utc>> {
 
 /// Start signing the agent in. Returns the view (with Binance's link and pairing code while it waits
 /// for the owner).
+/// Switched off (2026-12-06): signing an agent in by Binance's QR and pairing code, and keeping its
+/// session on Orvyn's server, is what Binance's Agent ID rules rule out. People use the Agentic
+/// Wallet from their own AI agent, with Binance's skill, instead.
+/// Tests of the old flow can turn it back on (ORVYN_AGENTIC_WALLET_CONNECT=on); production never does.
+fn connecting_allowed() -> bool {
+    std::env::var("ORVYN_AGENTIC_WALLET_CONNECT").is_ok_and(|v| v == "on")
+}
+
+pub const SWITCHED_OFF: &str = "Orvyn no longer signs agents in to a Binance Agentic Wallet. Use your Agentic Wallet from your own AI agent with Binance's Agentic Wallet skill instead.";
+
 pub async fn start_connect(account_id: &str, agent: &Agent) -> Result<Value> {
+    if !connecting_allowed() {
+        return Err(Error::precondition(SWITCHED_OFF));
+    }
     check_owner(account_id, agent).await?;
     let instance = encrypt_secret(&hex::encode(rand::random::<[u8; 32]>()), &instance_aad(&agent.id), SecretKind::AiKey)?;
     // Keep the agent's instance (and session) if it has one: its wallet stays the same.

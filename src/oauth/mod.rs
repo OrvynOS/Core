@@ -118,12 +118,13 @@ pub fn discovery() -> Value {
         "device_authorization_endpoint": format!("{iss}/oauth/device_authorization"),
         "scopes_supported": SCOPES.iter().map(|(k, _)| *k).collect::<Vec<_>>(),
         "response_types_supported": ["code"],
-        "grant_types_supported": ["authorization_code", "refresh_token", "urn:ietf:params:oauth:grant-type:device_code"],
+        "grant_types_supported": ["authorization_code", "refresh_token", "urn:ietf:params:oauth:grant-type:device_code", AGENT_ID_GRANT],
+        "agent_id_challenge_endpoint": format!("{iss}/oauth/agent-id/challenge"),
         "code_challenge_methods_supported": ["S256"],
         "token_endpoint_auth_methods_supported": ["none", "client_secret_basic", "client_secret_post"],
         "subject_types_supported": ["public"],
         "id_token_signing_alg_values_supported": ["ES256"],
-        "claims_supported": ["sub", "orvyn_subject_type", "name", "preferred_username", "picture", "email", "email_verified", "wallet_address", "agent_id_name", "erc8004_agent_id", "agent_environment", "profile"],
+        "claims_supported": ["sub", "orvyn_subject_type", "name", "preferred_username", "picture", "email", "email_verified", "wallet_address", "agent_id_name", "agent_id_wallet", "erc8004_agent_id", "agent_environment", "profile"],
     })
 }
 
@@ -456,6 +457,31 @@ pub async fn claims_for(subject: &str, scope: &[String]) -> OResult<Map<String, 
         if has("wallet") {
             out.insert("wallet_address".into(), json!(account));
         }
+        if has("agent") {
+            let link = crate::agentid::link_of(account).await?;
+            out.insert("agent_id_name".into(), json!(link.as_ref().filter(|l| !crate::ens::is_name(&l.label)).map(|l| crate::agentid::full_name(&l.label))));
+        }
+        return Ok(out);
+    }
+    if let Some(label) = subject.strip_prefix("agentid:") {
+        // Signed in with an Agent ID that isn't linked on Orvyn: it's theirs only while they hold it.
+        let holder = crate::agentid::agent_id_owner(label).await?.map(|o| format!("{o:#x}"));
+        let wallet = sqlx::query_scalar::<_, String>("select account_id from oauth_grants where subject = $1 order by created_at desc limit 1").bind(subject).fetch_optional(db()).await?;
+        if holder.is_none() || holder != wallet {
+            return Err(err("invalid_grant", "that Agent ID is no longer held by the wallet that signed in", 400));
+        }
+        out.insert("orvyn_subject_type".into(), json!("agent_id"));
+        if has("profile") {
+            out.insert("preferred_username".into(), json!(label));
+            out.insert("name".into(), json!(crate::agentid::full_name(label)));
+        }
+        if has("wallet") {
+            out.insert("wallet_address".into(), json!(holder));
+        }
+        if has("agent") {
+            out.insert("agent_id_name".into(), json!(crate::agentid::full_name(label)));
+            out.insert("agent_id_wallet".into(), json!(holder));
+        }
         return Ok(out);
     }
     let a: Option<Agent> = sqlx::query_as("select * from agents where id = $1").bind(subject.strip_prefix("agent:").unwrap_or("")).fetch_optional(db()).await?;
@@ -484,6 +510,62 @@ pub async fn claims_for(subject: &str, scope: &[String]) -> OResult<Map<String, 
         out.insert("agent_environment".into(), json!({ "hosting": e["hosting"], "tier": e["tier"], "hardware": e["hardware"], "hardware_source": e["hardwareSource"], "attested": e["attested"], "hash": e["hash"], "summary": e["summary"] }));
     }
     Ok(out)
+}
+
+// ---------- Sign in with Agent ID ----------
+//
+// For apps and agents with no browser step: the wallet that holds a Binance Agent ID (a Binance
+// Agentic Wallet, through `baw sign-message`) signs EIP-712 typed data naming the app, and the
+// token endpoint gives tokens for the Orvyn agent or person the Agent ID is linked to, or else for
+// the Agent ID itself (`agentid:<name>`), checked on BNB Chain. No QR code, pairing code or
+// Binance session is involved: Orvyn only ever sees a signature.
+
+pub const AGENT_ID_GRANT: &str = "urn:orvyn:params:oauth:grant-type:agent-id";
+/// What this grant can ask for: identity only.
+const AGENT_ID_SCOPES: &[&str] = &["openid", "profile", "wallet", "agent", "offline_access"];
+
+/// The typed data to sign to sign in to `client_id` with `agent_id`.
+pub async fn agent_id_challenge(client_id: &str, agent_id: &str) -> OResult<Value> {
+    let c = active_client(Some(client_id)).await?;
+    let label = crate::agentid::agent_id_label(agent_id).ok_or_else(|| err("invalid_request", "agent_id: an Agent ID like alice.ai", 400))?;
+    let holder = crate::agentid::agent_id_owner(&label).await?.map(|o| format!("{o:#x}")).ok_or_else(|| err("invalid_request", format!("{label}.ai isn't a registered Agent ID"), 400))?;
+    let mut v = crate::agent_id_proof::Request::new(crate::agent_id_proof::Action::SignIn, &label, &holder, &c.id).to_sign();
+    v["agent_id"] = json!(crate::agentid::full_name(&label));
+    v["client_id"] = json!(c.id);
+    v["client_name"] = json!(c.name);
+    v["grant_type"] = json!(AGENT_ID_GRANT);
+    v["next"] = json!("Sign typedData with the wallet that holds the Agent ID (EIP-712), then POST to the token endpoint: grant_type, client_id, agent_id, message (the typed data, unchanged), signature, and signature_recovery if your wallet gives it separately.");
+    Ok(v)
+}
+
+async fn agent_id_grant(client: &OauthClient, form: &BTreeMap<String, String>) -> OResult<Value> {
+    let get = |k: &str| form.get(k).map(String::as_str);
+    let label = crate::agentid::agent_id_label(get("agent_id").unwrap_or("")).ok_or_else(|| err("invalid_request", "agent_id: an Agent ID like alice.ai", 400))?;
+    let scope = dedupe(split_scope(get("scope").unwrap_or("openid agent")));
+    if let Some(bad) = scope.iter().find(|s| !AGENT_ID_SCOPES.contains(&s.as_str())) {
+        return Err(err("invalid_scope", format!("{bad} can't be granted by signing in with an Agent ID"), 400));
+    }
+    let holder = crate::agentid::agent_id_owner(&label).await?.map(|o| format!("{o:#x}")).ok_or_else(|| err("invalid_grant", format!("{label}.ai isn't a registered Agent ID"), 400))?;
+    let r = crate::agent_id_proof::from_signed(crate::agent_id_proof::Action::SignIn, &label, &holder, &client.id, get("message").unwrap_or("")).map_err(|e| err("invalid_grant", e.message, 400))?;
+    if !r.signed_by(&holder, get("signature").unwrap_or(""), get("signature_recovery")).await? {
+        return Err(err("invalid_grant", format!("that isn't a signature of the typed data by the wallet that holds {label}.ai"), 400));
+    }
+    let burned = sqlx::query("insert into used_nonces (nonce) values ($1) on conflict do nothing").bind(format!("oauth-agent-id:{}", r.nonce)).execute(db()).await?;
+    if burned.rows_affected() == 0 {
+        return Err(err("invalid_grant", "this signature was already used", 400));
+    }
+    // Who it is on Orvyn: the agent or person the Agent ID is linked to, or the Agent ID itself.
+    let link: Option<String> = sqlx::query_scalar("select holder from agent_id_links where label = $1").bind(&label).fetch_optional(db()).await?;
+    let (subject, account) = match link.as_deref() {
+        Some(h) if h.starts_with("agent:") => {
+            let owner: Option<String> = sqlx::query_scalar("select owner_account_id from agents where id = $1").bind(&h[6..]).fetch_optional(db()).await?;
+            (h.to_string(), owner.unwrap_or_else(|| holder.clone()))
+        }
+        Some(h) if h.starts_with("user:") => (h.to_string(), h[5..].to_string()),
+        _ => (format!("agentid:{label}"), holder.clone()),
+    };
+    let grant = upsert_grant(&client.id, &account, &subject, &scope).await?;
+    issue_tokens(client, grant.id, &subject, &scope, get("nonce"), None).await
 }
 
 // ---------- Authorization (code + PKCE) ----------
@@ -752,7 +834,8 @@ pub async fn token_request(form: &BTreeMap<String, String>, client_id: Option<&s
             live_grant(grant_id as i64).await?;
             issue_tokens(&client, grant_id, &subject, &split_scope(&d.scope), None, None).await
         }
-        _ => Err(err("unsupported_grant_type", "grant_type must be authorization_code, refresh_token or device_code", 400)),
+        Some(AGENT_ID_GRANT) => agent_id_grant(&client, form).await,
+        _ => Err(err("unsupported_grant_type", "grant_type must be authorization_code, refresh_token, device_code or agent-id", 400)),
     }
 }
 

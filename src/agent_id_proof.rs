@@ -24,6 +24,8 @@ pub enum Action {
     Agent,
     /// Binds to an agent's wallet, which becomes an Orvyn agent. `target`: that wallet (0x...).
     Bind,
+    /// Signs in to an app with Orvyn (OAuth). `target`: the app's client id.
+    SignIn,
 }
 
 impl Action {
@@ -32,6 +34,7 @@ impl Action {
             Action::Account => "Link this Agent ID to my Orvyn account",
             Action::Agent => "Link this Agent ID to my Orvyn agent",
             Action::Bind => "Bind this Agent ID to my agent's wallet on Orvyn",
+            Action::SignIn => "Sign in to this app with my Agent ID, through Orvyn",
         }
     }
 }
