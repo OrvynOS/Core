@@ -76,12 +76,28 @@ sol! {
         function cancelOffer(uint256 id) external;
         function acceptOffer(uint256 id) external;
         function withdraw() external;
+        function listMany(address[] nfts, uint256[] tokenIds, uint256[] prices, uint64 expiresAt) external returns (uint256[] memory);
+        function cancelListings(uint256[] ids) external;
+        function buyMany(uint256[] ids) external payable returns (uint256);
+        function makeCollectionOffer(address nft, uint256 price, uint32 quantity, uint64 expiresAt) external payable returns (uint256);
+        function cancelCollectionOffer(uint256 id) external;
+        function acceptCollectionOffer(uint256 id, uint256 tokenId) external;
         event Listed(uint256 indexed id, address indexed seller, address indexed nft, uint256 tokenId, uint256 price, uint64 expiresAt);
         event ListingCancelled(uint256 indexed id);
         event Sold(uint256 indexed id, address indexed buyer, address indexed seller, address nft, uint256 tokenId, uint256 price, uint256 fee, uint256 royalty);
         event OfferMade(uint256 indexed id, address indexed buyer, address indexed nft, uint256 tokenId, uint256 amount, uint64 expiresAt);
         event OfferCancelled(uint256 indexed id);
         event OfferAccepted(uint256 indexed id, address indexed seller, address indexed buyer, address nft, uint256 tokenId, uint256 amount, uint256 fee, uint256 royalty);
+        event CollectionOfferMade(uint256 indexed id, address indexed buyer, address indexed nft, uint256 price, uint32 quantity, uint64 expiresAt);
+        event CollectionOfferCancelled(uint256 indexed id, uint256 refunded);
+        event CollectionOfferAccepted(uint256 indexed id, address indexed seller, address indexed buyer, address nft, uint256 tokenId, uint256 price, uint256 fee, uint256 royalty);
+    }
+
+    #[sol(rpc)]
+    interface IErc721Meta {
+        function name() external view returns (string);
+        function symbol() external view returns (string);
+        function tokenURI(uint256 tokenId) external view returns (string);
     }
 }
 
@@ -101,7 +117,7 @@ pub fn launchpad() -> Option<Address> {
 }
 
 pub fn market() -> Option<Address> {
-    env_address("ORVYN_NFT_MARKET", "0x3D4A98817E85fb29fadd77D3bbFa02f26844F8c5")
+    env_address("ORVYN_NFT_MARKET", "0x64E238Ba6C2E78E2493ce3D591974FfA0807f64E")
 }
 
 pub fn genesis() -> Option<Address> {
@@ -390,6 +406,97 @@ pub async fn call(account: &str, b: &Value) -> Result<Value> {
         }
         "cancelOffer" => Ok(agentic_call(market()?, INftMarket::cancelOfferCall { id: U256::from(n("id")) }.abi_encode(), U256::ZERO, from, "Cancel your offer and take your BNB back")),
         "acceptOffer" => Ok(agentic_call(market()?, INftMarket::acceptOfferCall { id: U256::from(n("id")) }.abi_encode(), U256::ZERO, from, "Sell your NFT to this offer")),
+        "listMany" => {
+            let items = b["items"].as_array().ok_or_else(|| Error::invalid("items: a list of { collection, tokenId, price }"))?;
+            if items.is_empty() || items.len() > 50 {
+                return Err(Error::invalid("items: 1 to 50 NFTs."));
+            }
+            let (mut nfts, mut ids, mut prices) = (vec![], vec![], vec![]);
+            for it in items {
+                nfts.push(parse(it["collection"].as_str().unwrap_or(""), "collection")?);
+                ids.push(wei(&it["tokenId"], "tokenId")?);
+                let p = match &it["price"] {
+                    Value::String(v) => bnb_to_wei(v)?,
+                    Value::Number(v) => bnb_to_wei(&v.to_string())?,
+                    _ => return Err(Error::invalid("price: an amount of BNB like 0.05")),
+                };
+                if p.is_zero() {
+                    return Err(Error::invalid("Every price must be more than 0."));
+                }
+                prices.push(p);
+            }
+            let (count, expires) = (nfts.len(), n("expiresAt"));
+            let data = INftMarket::listManyCall { nfts, tokenIds: ids, prices, expiresAt: expires }.abi_encode();
+            Ok(agentic_call(market()?, data, U256::ZERO, from, &format!("List {count} NFTs")))
+        }
+        "cancelListings" => {
+            let ids: Vec<U256> = b["ids"].as_array().map(|a| a.iter().filter_map(|v| v.as_u64()).map(U256::from).collect()).unwrap_or_default();
+            if ids.is_empty() || ids.len() > 50 {
+                return Err(Error::invalid("ids: 1 to 50 listing ids."));
+            }
+            let count = ids.len();
+            Ok(agentic_call(market()?, INftMarket::cancelListingsCall { ids }.abi_encode(), U256::ZERO, from, &format!("Cancel {count} listings")))
+        }
+        "sweep" => {
+            // the cheapest live listings of a collection, not your own
+            let col = s("collection").to_lowercase();
+            let count = n("count").clamp(1, 50) as i64;
+            let max_each = match &b["maxPrice"] {
+                Value::Null => None,
+                Value::String(v) if v.trim().is_empty() => None,
+                Value::String(v) => Some(bnb_to_wei(v)?),
+                Value::Number(v) => Some(bnb_to_wei(&v.to_string())?),
+                _ => None,
+            };
+            let rows: Vec<(i64, String)> = sqlx::query_as(&format!("select l.id, l.price from nft_listings l where l.nft = $1 and l.seller <> $2 and {LIVE} order by l.price::numeric asc limit $3"))
+                .bind(&col)
+                .bind(&wallet)
+                .bind(count)
+                .fetch_all(db())
+                .await?;
+            let picked: Vec<(i64, U256)> = rows.into_iter().map(|(id, p)| (id, p.parse().unwrap_or_default())).filter(|(_, p)| max_each.is_none_or(|m| *p <= m)).collect();
+            if picked.is_empty() {
+                return Err(Error::not_found("Nothing for sale in this collection at that price."));
+            }
+            let total = picked.iter().fold(U256::ZERO, |a, (_, p)| a + *p);
+            let ids: Vec<U256> = picked.iter().map(|(id, _)| U256::from(*id as u64)).collect();
+            let mut v = agentic_call(market()?, INftMarket::buyManyCall { ids }.abi_encode(), total, from, &format!("Buy the {} cheapest NFTs (any already sold are skipped and their BNB sent back)", picked.len()));
+            v["listings"] = json!(picked.iter().map(|(id, p)| json!({ "id": id, "price": p.to_string() })).collect::<Vec<_>>());
+            Ok(v)
+        }
+        "buyMany" => {
+            // these listings, paid together (any gone by then are skipped and refunded)
+            let ids: Vec<i64> = b["ids"].as_array().map(|a| a.iter().filter_map(|v| v.as_i64()).collect()).unwrap_or_default();
+            if ids.is_empty() || ids.len() > 50 {
+                return Err(Error::invalid("ids: 1 to 50 listing ids."));
+            }
+            let rows: Vec<(i64, String)> = sqlx::query_as(&format!("select l.id, l.price from nft_listings l where l.id = any($1) and l.seller <> $2 and {LIVE}"))
+                .bind(&ids)
+                .bind(&wallet)
+                .fetch_all(db())
+                .await?;
+            if rows.is_empty() {
+                return Err(Error::not_found("Those NFTs aren't for sale any more."));
+            }
+            let total = rows.iter().fold(U256::ZERO, |a, (_, p)| a + p.parse::<U256>().unwrap_or_default());
+            let ids: Vec<U256> = rows.iter().map(|(id, _)| U256::from(*id as u64)).collect();
+            Ok(agentic_call(market()?, INftMarket::buyManyCall { ids }.abi_encode(), total, from, &format!("Buy {} NFTs (any already sold are skipped and their BNB sent back)", rows.len())))
+        }
+        "collectionOffer" => {
+            let col = parse(&s("collection"), "collection")?;
+            let price = bnb("price")?;
+            let q = n("quantity").max(1);
+            if price.is_zero() || q > 1000 {
+                return Err(Error::invalid("A price per NFT in BNB, and a quantity of 1 to 1,000."));
+            }
+            let data = INftMarket::makeCollectionOfferCall { nft: col, price, quantity: q as u32, expiresAt: n("expiresAt") }.abi_encode();
+            Ok(agentic_call(market()?, data, price * U256::from(q), from, &format!("Offer for {q} NFT(s) of this collection (the BNB is held until they're sold to you or you cancel)")))
+        }
+        "acceptCollectionOffer" => {
+            let data = INftMarket::acceptCollectionOfferCall { id: U256::from(n("id")), tokenId: wei(&b["tokenId"], "tokenId")? }.abi_encode();
+            Ok(agentic_call(market()?, data, U256::ZERO, from, "Sell your NFT to this collection offer"))
+        }
+        "cancelCollectionOffer" => Ok(agentic_call(market()?, INftMarket::cancelCollectionOfferCall { id: U256::from(n("id")) }.abi_encode(), U256::ZERO, from, "Cancel your collection offer and take back what's left")),
         "withdraw" => Ok(agentic_call(market()?, INftMarket::withdrawCall {}.abi_encode(), U256::ZERO, from, "Withdraw BNB the market kept for you")),
         "genesisApprove" | "genesisMint" => {
             let g = genesis().ok_or_else(|| Error::unavailable("Orvyn Genesis isn't on chain."))?;
@@ -415,6 +522,9 @@ pub async fn call(account: &str, b: &Value) -> Result<Value> {
 
 fn main_topics() -> Vec<B256> {
     vec![
+        INftMarket::CollectionOfferMade::SIGNATURE_HASH,
+        INftMarket::CollectionOfferCancelled::SIGNATURE_HASH,
+        INftMarket::CollectionOfferAccepted::SIGNATURE_HASH,
         INftLaunchpad::CollectionCreated::SIGNATURE_HASH,
         INftMarket::Listed::SIGNATURE_HASH,
         INftMarket::ListingCancelled::SIGNATURE_HASH,
@@ -484,12 +594,19 @@ fn s256(v: U256) -> String {
     v.to_string()
 }
 
-async fn activity(log: &Log, kind: &str, wallet: Address, nft: Address, token: Option<U256>, quantity: u64, amount: U256, currency: &str) -> Result<()> {
-    sqlx::query("insert into nft_activity (tx, log_index, kind, wallet, nft, token_id, quantity, amount, currency, block) values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) on conflict do nothing")
-        .bind(log.transaction_hash.map(|h| format!("{h:#x}")).unwrap_or_default())
-        .bind(log.log_index.unwrap_or(0) as i32)
+fn tx_of(log: &Log) -> String {
+    log.transaction_hash.map(|h| format!("{h:#x}")).unwrap_or_default()
+}
+
+/// One line of activity: a mint, a buy or a sell (`counterparty`: the other side of a sale).
+#[allow(clippy::too_many_arguments)]
+async fn activity(log: &Log, index: i32, kind: &str, wallet: Address, counterparty: Option<Address>, nft: Address, token: Option<U256>, quantity: u64, amount: U256, currency: &str) -> Result<bool> {
+    let n = sqlx::query("insert into nft_activity (tx, log_index, kind, wallet, counterparty, nft, token_id, quantity, amount, currency, block) values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) on conflict do nothing")
+        .bind(tx_of(log))
+        .bind(index)
         .bind(kind)
         .bind(addr(wallet))
+        .bind(counterparty.map(addr))
         .bind(addr(nft))
         .bind(token.map(s256))
         .bind(quantity as i64)
@@ -498,7 +615,51 @@ async fn activity(log: &Log, kind: &str, wallet: Address, nft: Address, token: O
         .bind(log.block_number.unwrap_or(0) as i64)
         .execute(db())
         .await?;
+    Ok(n.rows_affected() > 0)
+}
+
+/// A sale: the buyer's and seller's lines, the new owner, and the NFT's listing ended.
+async fn sale(log: &Log, buyer: Address, seller: Address, nft: Address, token: U256, amount: U256) -> Result<()> {
+    let i = log.log_index.unwrap_or(0) as i32;
+    activity(log, i, "buy", buyer, Some(seller), nft, Some(token), 1, amount, "BNB").await?;
+    activity(log, -i - 1, "sell", seller, Some(buyer), nft, Some(token), 1, amount, "BNB").await?;
+    owner(nft, token, buyer).await?;
+    sqlx::query("update nft_listings set state = 'cancelled', updated_at = now() where nft = $1 and token_id = $2 and state = 'active'").bind(addr(nft)).bind(s256(token)).execute(db()).await?;
     Ok(())
+}
+
+async fn owner(nft: Address, token: U256, to: Address) -> Result<()> {
+    sqlx::query("insert into nft_tokens (collection, token_id, owner) values ($1, $2, $3) on conflict (collection, token_id) do update set owner = excluded.owner, updated_at = now()")
+        .bind(addr(nft))
+        .bind(s256(token))
+        .bind(addr(to))
+        .execute(db())
+        .await?;
+    Ok(())
+}
+
+/// Any ERC-721 can be traded on the market: one Orvyn hasn't seen is added (its transfers are read
+/// from then on).
+async fn ensure_collection(nft: Address, block: i64) -> Result<()> {
+    let known: bool = sqlx::query_scalar("select exists (select 1 from nft_collections where address = $1)").bind(addr(nft)).fetch_one(db()).await?;
+    if known {
+        return Ok(());
+    }
+    let c = IErc721Meta::new(nft, evm::bsc());
+    let name = c.name().call().await.unwrap_or_else(|_| format!("{}…{}", &addr(nft)[..6], &addr(nft)[38..]));
+    let symbol = c.symbol().call().await.unwrap_or_default();
+    sqlx::query("insert into nft_collections (address, kind, creator, made_by, name, symbol, max_supply, block) values ($1, 'external', '', '', $2, $3, 0, $4) on conflict (address) do nothing")
+        .bind(addr(nft))
+        .bind(name.chars().take(80).collect::<String>())
+        .bind(symbol.chars().take(20).collect::<String>())
+        .bind(block)
+        .execute(db())
+        .await?;
+    Ok(())
+}
+
+fn when(t: u64) -> Option<chrono::DateTime<chrono::Utc>> {
+    (t != 0).then(|| chrono::DateTime::from_timestamp(t as i64, 0)).flatten()
 }
 
 /// Store one event (from `sync`, `record_tx` or a test).
@@ -545,14 +706,7 @@ pub async fn ingest(log: &Log) -> Result<bool> {
         if topics.len() != 4 {
             return Ok(false);
         }
-        let to = Address::from_word(topics[2]);
-        let id = U256::from_be_bytes(topics[3].0);
-        sqlx::query("insert into nft_tokens (collection, token_id, owner) values ($1, $2, $3) on conflict (collection, token_id) do update set owner = excluded.owner, updated_at = now()")
-            .bind(addr(at))
-            .bind(s256(id))
-            .bind(addr(to))
-            .execute(db())
-            .await?;
+        owner(at, U256::from_be_bytes(topics[3].0), Address::from_word(topics[2])).await?;
         return Ok(true);
     }
     if t == INftCollection::Minted::SIGNATURE_HASH || t == IGenesis::Minted::SIGNATURE_HASH {
@@ -563,18 +717,17 @@ pub async fn ingest(log: &Log) -> Result<bool> {
             let e = INftCollection::Minted::decode_log_data(log.data()).map_err(bad)?;
             (e.to, e.quantity, e.paid, "BNB")
         };
-        let tx = log.transaction_hash.map(|h| format!("{h:#x}")).unwrap_or_default();
-        let fresh: bool = sqlx::query_scalar("select not exists (select 1 from nft_activity where tx = $1 and log_index = $2)").bind(&tx).bind(log.log_index.unwrap_or(0) as i32).fetch_one(db()).await?;
+        let fresh = activity(log, log.log_index.unwrap_or(0) as i32, "mint", to, None, at, None, q, paid, currency).await?;
         if fresh {
-            activity(log, "mint", to, at, None, q, paid, currency).await?;
             sqlx::query("update nft_collections set minted = minted + $2 where address = $1").bind(addr(at)).bind(q as i64).execute(db()).await?;
         }
         return Ok(fresh);
     }
     if t == INftMarket::Listed::SIGNATURE_HASH {
         let e = INftMarket::Listed::decode_log_data(log.data()).map_err(bad)?;
-        let expires = (e.expiresAt != 0).then(|| chrono::DateTime::from_timestamp(e.expiresAt as i64, 0)).flatten();
-        // a new listing replaces the last one for the same NFT (the contract allows one)
+        ensure_collection(e.nft, block).await?;
+        // the seller owns it now (the market checked)
+        owner(e.nft, e.tokenId, e.seller).await?;
         sqlx::query("update nft_listings set state = 'cancelled', updated_at = now() where nft = $1 and token_id = $2 and state = 'active'").bind(addr(e.nft)).bind(s256(e.tokenId)).execute(db()).await?;
         let n = sqlx::query("insert into nft_listings (id, seller, nft, token_id, price, expires_at, block) values ($1, $2, $3, $4, $5, $6, $7) on conflict (id) do nothing")
             .bind(e.id.to::<i64>())
@@ -582,7 +735,7 @@ pub async fn ingest(log: &Log) -> Result<bool> {
             .bind(addr(e.nft))
             .bind(s256(e.tokenId))
             .bind(s256(e.price))
-            .bind(expires)
+            .bind(when(e.expiresAt))
             .bind(block)
             .execute(db())
             .await?;
@@ -596,21 +749,19 @@ pub async fn ingest(log: &Log) -> Result<bool> {
     if t == INftMarket::Sold::SIGNATURE_HASH {
         let e = INftMarket::Sold::decode_log_data(log.data()).map_err(bad)?;
         sqlx::query("update nft_listings set state = 'sold', buyer = $2, updated_at = now() where id = $1").bind(e.id.to::<i64>()).bind(addr(e.buyer)).execute(db()).await?;
-        activity(log, "buy", e.buyer, e.nft, Some(e.tokenId), 1, e.price, "BNB").await?;
-        activity_second(log, "sell", e.seller, e.nft, e.tokenId, e.price).await?;
-        owner(e.nft, e.tokenId, e.buyer).await?;
+        sale(log, e.buyer, e.seller, e.nft, e.tokenId, e.price).await?;
         return Ok(true);
     }
     if t == INftMarket::OfferMade::SIGNATURE_HASH {
         let e = INftMarket::OfferMade::decode_log_data(log.data()).map_err(bad)?;
-        let expires = (e.expiresAt != 0).then(|| chrono::DateTime::from_timestamp(e.expiresAt as i64, 0)).flatten();
+        ensure_collection(e.nft, block).await?;
         let n = sqlx::query("insert into nft_offers (id, buyer, nft, token_id, amount, expires_at, block) values ($1, $2, $3, $4, $5, $6, $7) on conflict (id) do nothing")
             .bind(e.id.to::<i64>())
             .bind(addr(e.buyer))
             .bind(addr(e.nft))
             .bind(s256(e.tokenId))
             .bind(s256(e.amount))
-            .bind(expires)
+            .bind(when(e.expiresAt))
             .bind(block)
             .execute(db())
             .await?;
@@ -624,90 +775,284 @@ pub async fn ingest(log: &Log) -> Result<bool> {
     if t == INftMarket::OfferAccepted::SIGNATURE_HASH {
         let e = INftMarket::OfferAccepted::decode_log_data(log.data()).map_err(bad)?;
         sqlx::query("update nft_offers set state = 'accepted', seller = $2, updated_at = now() where id = $1").bind(e.id.to::<i64>()).bind(addr(e.seller)).execute(db()).await?;
-        sqlx::query("update nft_listings set state = 'cancelled', updated_at = now() where nft = $1 and token_id = $2 and state = 'active'").bind(addr(e.nft)).bind(s256(e.tokenId)).execute(db()).await?;
-        activity(log, "buy", e.buyer, e.nft, Some(e.tokenId), 1, e.amount, "BNB").await?;
-        activity_second(log, "sell", e.seller, e.nft, e.tokenId, e.amount).await?;
-        owner(e.nft, e.tokenId, e.buyer).await?;
+        sale(log, e.buyer, e.seller, e.nft, e.tokenId, e.amount).await?;
         return Ok(true);
+    }
+    if t == INftMarket::CollectionOfferMade::SIGNATURE_HASH {
+        let e = INftMarket::CollectionOfferMade::decode_log_data(log.data()).map_err(bad)?;
+        ensure_collection(e.nft, block).await?;
+        let n = sqlx::query("insert into nft_collection_offers (id, buyer, nft, price, quantity, remaining, expires_at, block) values ($1, $2, $3, $4, $5, $5, $6, $7) on conflict (id) do nothing")
+            .bind(e.id.to::<i64>())
+            .bind(addr(e.buyer))
+            .bind(addr(e.nft))
+            .bind(s256(e.price))
+            .bind(e.quantity as i32)
+            .bind(when(e.expiresAt))
+            .bind(block)
+            .execute(db())
+            .await?;
+        return Ok(n.rows_affected() > 0);
+    }
+    if t == INftMarket::CollectionOfferCancelled::SIGNATURE_HASH {
+        let e = INftMarket::CollectionOfferCancelled::decode_log_data(log.data()).map_err(bad)?;
+        sqlx::query("update nft_collection_offers set state = 'cancelled', remaining = 0, updated_at = now() where id = $1").bind(e.id.to::<i64>()).execute(db()).await?;
+        return Ok(true);
+    }
+    if t == INftMarket::CollectionOfferAccepted::SIGNATURE_HASH {
+        let e = INftMarket::CollectionOfferAccepted::decode_log_data(log.data()).map_err(bad)?;
+        let fresh: bool = sqlx::query_scalar("select not exists (select 1 from nft_activity where tx = $1 and log_index = $2)").bind(tx_of(log)).bind(log.log_index.unwrap_or(0) as i32).fetch_one(db()).await?;
+        if fresh {
+            sqlx::query("update nft_collection_offers set remaining = greatest(remaining - 1, 0), state = case when remaining <= 1 then 'filled' else state end, updated_at = now() where id = $1")
+                .bind(e.id.to::<i64>())
+                .execute(db())
+                .await?;
+            sale(log, e.buyer, e.seller, e.nft, e.tokenId, e.price).await?;
+        }
+        return Ok(fresh);
     }
     Ok(false)
 }
 
-/// The seller's side of a sale (same log, stored apart).
-async fn activity_second(log: &Log, kind: &str, wallet: Address, nft: Address, token: U256, amount: U256) -> Result<()> {
-    sqlx::query("insert into nft_activity (tx, log_index, kind, wallet, nft, token_id, quantity, amount, currency, block) values ($1, $2, $3, $4, $5, $6, 1, $7, 'BNB', $8) on conflict do nothing")
-        .bind(log.transaction_hash.map(|h| format!("{h:#x}")).unwrap_or_default())
-        .bind(-(log.log_index.unwrap_or(0) as i32) - 1)
-        .bind(kind)
-        .bind(addr(wallet))
-        .bind(addr(nft))
-        .bind(s256(token))
-        .bind(s256(amount))
-        .bind(log.block_number.unwrap_or(0) as i64)
-        .execute(db())
-        .await?;
-    Ok(())
+// ---------- metadata ----------
+
+/// An ipfs:// address through a public gateway.
+fn web_url(u: &str) -> String {
+    match u.strip_prefix("ipfs://") {
+        Some(rest) => format!("https://ipfs.io/ipfs/{}", rest.trim_start_matches("ipfs/")),
+        None => u.to_string(),
+    }
 }
 
-async fn owner(nft: Address, token: U256, to: Address) -> Result<()> {
-    sqlx::query("insert into nft_tokens (collection, token_id, owner) values ($1, $2, $3) on conflict (collection, token_id) do update set owner = excluded.owner, updated_at = now()")
-        .bind(addr(nft))
-        .bind(s256(token))
-        .bind(addr(to))
-        .execute(db())
-        .await?;
-    Ok(())
+/// A token's name, picture and traits: Orvyn's own for launchpad collections and Genesis, otherwise
+/// read from its tokenURI (cached for a day; failures are cached for an hour).
+pub async fn token_meta(collection: &str, token_id: &str) -> Result<Value> {
+    let c = collection.trim().to_lowercase();
+    let kind: Option<(String, String, Option<String>, Option<String>)> =
+        sqlx::query_as("select c.kind, c.name, d.image, d.description from nft_collections c left join nft_drafts d on d.id = c.draft where c.address = $1").bind(&c).fetch_optional(db()).await?;
+    if let Some((kind, name, image, description)) = &kind {
+        if kind == "genesis" {
+            return genesis_meta(token_id.parse().unwrap_or(0));
+        }
+        if kind == "launchpad" && image.is_some() {
+            return Ok(json!({ "name": format!("{name} #{token_id}"), "image": image, "description": description, "attributes": [] }));
+        }
+    }
+    let cached: Option<(Option<String>, Option<String>, Option<String>, Value, Option<String>, chrono::DateTime<chrono::Utc>)> =
+        sqlx::query_as("select name, image, description, attributes, error, fetched_at from nft_token_meta where collection = $1 and token_id = $2").bind(&c).bind(token_id).fetch_optional(db()).await?;
+    if let Some((name, image, description, attributes, error, at)) = &cached {
+        let age = chrono::Utc::now() - *at;
+        if (error.is_none() && age.num_hours() < 24) || (error.is_some() && age.num_minutes() < 60) {
+            return Ok(json!({ "name": name, "image": image, "description": description, "attributes": attributes }));
+        }
+    }
+    let fetched = fetch_meta(&c, token_id).await;
+    let (name, image, description, attributes, error) = match &fetched {
+        Ok(v) => (
+            v["name"].as_str().map(|s| s.chars().take(120).collect::<String>()),
+            v["image"].as_str().or(v["image_url"].as_str()).map(web_url),
+            v["description"].as_str().map(|s| s.chars().take(2000).collect::<String>()),
+            if v["attributes"].is_array() { v["attributes"].clone() } else { json!([]) },
+            None,
+        ),
+        Err(e) => (None, None, None, json!([]), Some(e.message.clone())),
+    };
+    sqlx::query(
+        "insert into nft_token_meta (collection, token_id, name, image, description, attributes, error, fetched_at) values ($1, $2, $3, $4, $5, $6, $7, now())
+         on conflict (collection, token_id) do update set name = excluded.name, image = excluded.image, description = excluded.description, attributes = excluded.attributes, error = excluded.error, fetched_at = now()",
+    )
+    .bind(&c)
+    .bind(token_id)
+    .bind(&name)
+    .bind(&image)
+    .bind(&description)
+    .bind(&attributes)
+    .bind(&error)
+    .execute(db())
+    .await?;
+    let fallback = kind.map(|k| format!("{} #{token_id}", k.1));
+    Ok(json!({ "name": name.or(fallback), "image": image, "description": description, "attributes": attributes }))
+}
+
+async fn fetch_meta(collection: &str, token_id: &str) -> Result<Value> {
+    let c: Address = collection.parse().map_err(|_| Error::invalid("collection"))?;
+    let id: U256 = token_id.parse().map_err(|_| Error::invalid("tokenId"))?;
+    let uri = IErc721Meta::new(c, evm::bsc()).tokenURI(id).call().await.map_err(evm::rpc_error)?;
+    if let Some(b64) = uri.strip_prefix("data:application/json;base64,") {
+        use base64::Engine;
+        let bytes = base64::engine::general_purpose::STANDARD.decode(b64).map_err(|_| Error::invalid("tokenURI isn't valid base64"))?;
+        return serde_json::from_slice(&bytes).map_err(|_| Error::invalid("tokenURI isn't JSON"));
+    }
+    if let Some(raw) = uri.strip_prefix("data:application/json,") {
+        return serde_json::from_str(raw).map_err(|_| Error::invalid("tokenURI isn't JSON"));
+    }
+    let url = web_url(&uri);
+    if !url.starts_with("https://") {
+        return Err(Error::invalid("tokenURI isn't an https or ipfs address"));
+    }
+    let res = crate::http::client().get(&url).timeout(std::time::Duration::from_secs(8)).send().await.map_err(|e| Error::unavailable(format!("metadata: {e}")))?;
+    if !res.status().is_success() {
+        return Err(Error::unavailable(format!("metadata: {}", res.status())));
+    }
+    let bytes = res.bytes().await.map_err(|e| Error::unavailable(format!("metadata: {e}")))?;
+    if bytes.len() > 200_000 {
+        return Err(Error::invalid("metadata is too large"));
+    }
+    serde_json::from_slice(&bytes).map_err(|_| Error::invalid("metadata isn't JSON"))
 }
 
 // ---------- views ----------
 
 type CollectionRow = (String, String, String, String, String, i64, i16, String, String, String, i64, i64, Option<String>, chrono::DateTime<chrono::Utc>);
 const COLLECTION: &str = "select c.address, c.kind, c.creator, c.name, c.symbol, c.max_supply, c.mode, c.price, c.step, c.currency, c.min_points, c.minted, d.image, c.created_at from nft_collections c left join nft_drafts d on d.id = c.draft";
-
 const MODES: [&str; 3] = ["free", "fixed", "rising"];
+
+/// Live listings: active, not expired, and the seller still holds the NFT.
+const LIVE: &str = "l.state = 'active' and (l.expires_at is null or l.expires_at > now()) and exists (select 1 from nft_tokens t where t.collection = l.nft and t.token_id = l.token_id and t.owner = l.seller)";
 
 fn collection_json(r: CollectionRow) -> Value {
     let (address, kind, creator, name, symbol, max, mode, price, step, currency, min_points, minted, image, created) = r;
-    let image = if kind == "genesis" { Some(format!("{}/nft/genesis/{}.svg", api_base(), minted + 1)) } else { image };
+    let image = if kind == "genesis" { Some(format!("{}/nft/genesis/{}.svg", api_base(), minted.min(GENESIS_SUPPLY - 1) + 1)) } else { image };
     let p: U256 = price.parse().unwrap_or_default();
     let st: U256 = step.parse().unwrap_or_default();
     json!({
         "address": address, "kind": kind, "creator": creator, "name": name, "symbol": symbol, "image": image,
-        "maxSupply": max, "minted": minted, "soldOut": minted >= max,
+        "maxSupply": max, "minted": minted, "soldOut": kind != "external" && minted >= max,
         "mode": MODES.get(mode as usize).copied().unwrap_or("free"),
         "price": price, "step": step, "nextPrice": (p + st * U256::from(minted.max(0) as u64)).to_string(),
         "currency": currency, "minPoints": min_points, "createdAt": crate::public::iso(created),
     })
 }
 
+/// Floor, volume, owners, sales and the best collection offer, for these collections.
+async fn stats(addresses: &[String]) -> Result<std::collections::HashMap<String, Value>> {
+    type S = (String, Option<String>, Option<String>, Option<String>, i64, i64, i64, Option<String>);
+    let rows: Vec<S> = sqlx::query_as(&format!(
+        "select c.address,
+           (select min(l.price::numeric)::text from nft_listings l where l.nft = c.address and {LIVE}),
+           (select sum(a.amount::numeric)::text from nft_activity a where a.nft = c.address and a.kind = 'buy'),
+           (select sum(a.amount::numeric)::text from nft_activity a where a.nft = c.address and a.kind = 'buy' and a.created_at > now() - interval '1 day'),
+           (select count(distinct t.owner) from nft_tokens t where t.collection = c.address and t.owner <> '0x0000000000000000000000000000000000000000'),
+           (select count(*) from nft_activity a where a.nft = c.address and a.kind = 'buy'),
+           (select count(*) from nft_listings l where l.nft = c.address and {LIVE}),
+           (select max(o.price::numeric)::text from nft_collection_offers o where o.nft = c.address and o.state = 'active' and o.remaining > 0 and (o.expires_at is null or o.expires_at > now()))
+         from nft_collections c where c.address = any($1)"
+    ))
+    .bind(addresses)
+    .fetch_all(db())
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(a, floor, vol, vol24, owners, sales, listed, best)| {
+            (a, json!({ "floor": floor, "volume": vol.unwrap_or_else(|| "0".into()), "volume24h": vol24.unwrap_or_else(|| "0".into()), "owners": owners, "sales": sales, "listed": listed, "bestOffer": best }))
+        })
+        .collect())
+}
+
+/// Collections, searched and sorted: `sort` = trending (24h volume), volume, floor, new; `q` matches
+/// the name, symbol or address.
+pub async fn collections_view(q: Option<&str>, sort: &str, limit: i64) -> Result<Value> {
+    ensure_genesis().await?;
+    let q = q.map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty());
+    let rows: Vec<CollectionRow> = sqlx::query_as(&format!(
+        "{COLLECTION} where ($1::text is null or lower(c.name) like '%' || $1 || '%' or lower(c.symbol) like '%' || $1 || '%' or c.address = $1) order by c.created_at desc limit 500"
+    ))
+    .bind(&q)
+    .fetch_all(db())
+    .await?;
+    let addresses: Vec<String> = rows.iter().map(|r| r.0.clone()).collect();
+    let st = stats(&addresses).await?;
+    let mut out: Vec<Value> = rows
+        .into_iter()
+        .map(|r| {
+            let a = r.0.clone();
+            let mut v = collection_json(r);
+            v["stats"] = st.get(&a).cloned().unwrap_or(Value::Null);
+            v
+        })
+        .collect();
+    let num = |v: &Value, k: &str| v["stats"][k].as_str().and_then(|s| s.parse::<f64>().ok());
+    match sort {
+        "volume" => out.sort_by(|a, b| num(b, "volume").unwrap_or(0.0).total_cmp(&num(a, "volume").unwrap_or(0.0))),
+        "floor" => out.sort_by(|a, b| num(a, "floor").unwrap_or(f64::MAX).total_cmp(&num(b, "floor").unwrap_or(f64::MAX))),
+        "new" => {}
+        _ => out.sort_by(|a, b| {
+            num(b, "volume24h").unwrap_or(0.0).total_cmp(&num(a, "volume24h").unwrap_or(0.0)).then(b["stats"]["sales"].as_i64().unwrap_or(0).cmp(&a["stats"]["sales"].as_i64().unwrap_or(0)))
+        }),
+    }
+    out.truncate(limit.clamp(1, 200) as usize);
+    Ok(json!(out))
+}
+
 pub async fn overview() -> Result<Value> {
     ensure_genesis().await?;
-    let cols: Vec<CollectionRow> = sqlx::query_as(&format!("{COLLECTION} where c.kind <> 'genesis' order by c.created_at desc limit 60")).fetch_all(db()).await?;
+    let trending = collections_view(None, "trending", 24).await?;
+    let collections: Vec<Value> = trending.as_array().cloned().unwrap_or_default().into_iter().filter(|c| c["kind"] != "genesis").collect();
     Ok(json!({
         "contracts": { "launchpad": launchpad().map(addr), "market": market().map(addr), "genesis": genesis().map(addr) },
         "genesis": genesis_status().await?,
-        "collections": cols.into_iter().map(collection_json).collect::<Vec<_>>(),
-        "listings": listings(None, 60).await?,
+        "collections": collections,
+        "listings": listings(None, "recent", 48).await?,
+        "activity": activity_feed(None, None, 30).await?,
         "fees": { "marketBps": 200, "mintBps": 200, "maxRoyaltyBps": 1000 },
     }))
 }
 
-async fn listings(nft: Option<&str>, limit: i64) -> Result<Value> {
-    type L = (i64, String, String, String, String, Option<chrono::DateTime<chrono::Utc>>, Option<String>, Option<String>);
-    let rows: Vec<L> = sqlx::query_as(
-        "select l.id, l.seller, l.nft, l.token_id, l.price, l.expires_at, c.name, d.image from nft_listings l
+async fn listings(nft: Option<&str>, sort: &str, limit: i64) -> Result<Value> {
+    type L = (i64, String, String, String, String, Option<chrono::DateTime<chrono::Utc>>, Option<String>, Option<String>, Option<String>);
+    let order = match sort {
+        "price" => "l.price::numeric asc",
+        "price_desc" => "l.price::numeric desc",
+        _ => "l.id desc",
+    };
+    let rows: Vec<L> = sqlx::query_as(&format!(
+        "select l.id, l.seller, l.nft, l.token_id, l.price, l.expires_at, c.name, coalesce(m.image, d.image), m.name from nft_listings l
          left join nft_collections c on c.address = l.nft left join nft_drafts d on d.id = c.draft
-         where l.state = 'active' and (l.expires_at is null or l.expires_at > now()) and ($1::text is null or l.nft = $1)
-           and exists (select 1 from nft_tokens t where t.collection = l.nft and t.token_id = l.token_id and t.owner = l.seller)
-         order by l.id desc limit $2",
-    )
+         left join nft_token_meta m on m.collection = l.nft and m.token_id = l.token_id
+         where {LIVE} and ($1::text is null or l.nft = $1)
+         order by {order} limit $2"
+    ))
     .bind(nft)
-    .bind(limit)
+    .bind(limit.clamp(1, 500))
     .fetch_all(db())
     .await?;
     Ok(json!(rows
         .into_iter()
-        .map(|(id, seller, nft, token, price, exp, name, image)| json!({ "id": id, "seller": seller, "nft": nft, "tokenId": token, "price": price, "expiresAt": exp.map(crate::public::iso), "collection": name, "image": image }))
+        .map(|(id, seller, nft, token, price, exp, name, image, item)| json!({ "id": id, "seller": seller, "nft": nft, "tokenId": token, "price": price, "expiresAt": exp.map(crate::public::iso), "collection": name, "name": item, "image": image }))
+        .collect::<Vec<_>>()))
+}
+
+/// Recent mints and sales: everywhere, in a collection, or for one NFT.
+pub async fn activity_feed(nft: Option<&str>, token: Option<&str>, limit: i64) -> Result<Value> {
+    type A = (String, String, String, Option<String>, String, Option<String>, i64, String, String, chrono::DateTime<chrono::Utc>, Option<String>);
+    let rows: Vec<A> = sqlx::query_as(
+        "select a.tx, a.kind, a.wallet, a.counterparty, a.nft, a.token_id, a.quantity, a.amount, a.currency, a.created_at, c.name from nft_activity a
+         left join nft_collections c on c.address = a.nft
+         where a.kind in ('mint', 'buy') and ($1::text is null or a.nft = $1) and ($2::text is null or a.token_id = $2)
+         order by a.block desc, a.log_index desc limit $3",
+    )
+    .bind(nft)
+    .bind(token)
+    .bind(limit.clamp(1, 200))
+    .fetch_all(db())
+    .await?;
+    Ok(json!(rows
+        .into_iter()
+        .map(|(tx, kind, wallet, other, nft, token, q, amount, currency, at, name)| {
+            let (event, from, to) = if kind == "buy" { ("sale", other, Some(wallet)) } else { ("mint", None, Some(wallet)) };
+            json!({ "event": event, "tx": tx, "from": from, "to": to, "nft": nft, "tokenId": token, "quantity": q, "amount": amount, "currency": currency, "at": crate::public::iso(at), "collection": name })
+        })
+        .collect::<Vec<_>>()))
+}
+
+async fn collection_offers(nft: &str) -> Result<Value> {
+    type O = (i64, String, String, i32, i32, Option<chrono::DateTime<chrono::Utc>>);
+    let rows: Vec<O> = sqlx::query_as("select id, buyer, price, quantity, remaining, expires_at from nft_collection_offers where nft = $1 and state = 'active' and remaining > 0 and (expires_at is null or expires_at > now()) order by price::numeric desc limit 100")
+        .bind(nft)
+        .fetch_all(db())
+        .await?;
+    Ok(json!(rows
+        .into_iter()
+        .map(|(id, buyer, price, q, left, exp)| json!({ "id": id, "buyer": buyer, "price": price, "quantity": q, "remaining": left, "expiresAt": exp.map(crate::public::iso) }))
         .collect::<Vec<_>>()))
 }
 
@@ -716,28 +1061,107 @@ pub async fn collection(address: &str) -> Result<Value> {
     let a = address.trim().to_lowercase();
     let row: Option<CollectionRow> = sqlx::query_as(&format!("{COLLECTION} where c.address = $1")).bind(&a).fetch_optional(db()).await?;
     let mut v = collection_json(row.ok_or_else(|| Error::not_found("No such collection on Orvyn."))?);
-    let tokens: Vec<(String, String)> = sqlx::query_as("select token_id, owner from nft_tokens where collection = $1 order by length(token_id), token_id limit 500").bind(&a).fetch_all(db()).await?;
-    v["tokens"] = json!(tokens.into_iter().map(|(id, owner)| json!({ "tokenId": id, "owner": owner })).collect::<Vec<_>>());
-    v["listings"] = listings(Some(&a), 200).await?;
+    v["stats"] = stats(std::slice::from_ref(&a)).await?.remove(&a).unwrap_or(Value::Null);
+    v["listings"] = listings(Some(&a), "price", 200).await?;
+    v["collectionOffers"] = collection_offers(&a).await?;
+    v["activity"] = activity_feed(Some(&a), None, 50).await?;
     type O = (i64, String, String, String, Option<chrono::DateTime<chrono::Utc>>);
     let offers: Vec<O> = sqlx::query_as("select id, buyer, token_id, amount, expires_at from nft_offers where nft = $1 and state = 'active' and (expires_at is null or expires_at > now()) order by id desc limit 200").bind(&a).fetch_all(db()).await?;
     v["offers"] = json!(offers.into_iter().map(|(id, buyer, token, amount, exp)| json!({ "id": id, "buyer": buyer, "tokenId": token, "amount": amount, "expiresAt": exp.map(crate::public::iso) })).collect::<Vec<_>>());
     Ok(v)
 }
 
+/// A collection's NFTs, for the gallery: `status` = all or listed; `sort` = price, price_desc, id.
+pub async fn items(address: &str, status: &str, sort: &str, offset: i64, limit: i64) -> Result<Value> {
+    let a = address.trim().to_lowercase();
+    let order = match sort {
+        "price_desc" => "l.price::numeric desc nulls last, length(t.token_id), t.token_id",
+        "id" => "length(t.token_id), t.token_id",
+        _ => "l.price::numeric asc nulls last, length(t.token_id), t.token_id",
+    };
+    let listed_only = status == "listed";
+    type I = (String, String, Option<i64>, Option<String>, Option<String>, Option<String>);
+    let rows: Vec<I> = sqlx::query_as(&format!(
+        "select t.token_id, t.owner, l.id, l.price, m.name, m.image from nft_tokens t
+         left join nft_listings l on l.nft = t.collection and l.token_id = t.token_id and {LIVE}
+         left join nft_token_meta m on m.collection = t.collection and m.token_id = t.token_id
+         where t.collection = $1 and t.owner <> '0x0000000000000000000000000000000000000000' and (not $2 or l.id is not null)
+         order by {order} offset $3 limit $4"
+    ))
+    .bind(&a)
+    .bind(listed_only)
+    .bind(offset.max(0))
+    .bind(limit.clamp(1, 100))
+    .fetch_all(db())
+    .await?;
+    // fill in names and pictures not seen yet (a few at a time)
+    let mut out = Vec::with_capacity(rows.len());
+    let mut fetched = 0;
+    for (id, owner, listing, price, name, image) in rows {
+        let (name, image) = if image.is_none() && fetched < 12 {
+            fetched += 1;
+            let m = token_meta(&a, &id).await.unwrap_or(Value::Null);
+            (m["name"].as_str().map(str::to_string).or(name), m["image"].as_str().map(str::to_string))
+        } else {
+            (name, image)
+        };
+        out.push(json!({ "tokenId": id, "owner": owner, "listingId": listing, "price": price, "name": name, "image": image }));
+    }
+    Ok(json!(out))
+}
+
+/// One NFT: its picture and traits, owner, listing, offers, the collection's best offer, history.
+pub async fn item(address: &str, token_id: &str) -> Result<Value> {
+    let a = address.trim().to_lowercase();
+    let token = token_id.trim().to_string();
+    let col: Option<CollectionRow> = sqlx::query_as(&format!("{COLLECTION} where c.address = $1")).bind(&a).fetch_optional(db()).await?;
+    let col = col.ok_or_else(|| Error::not_found("No such collection on Orvyn."))?;
+    let owner: Option<String> = sqlx::query_scalar("select owner from nft_tokens where collection = $1 and token_id = $2").bind(&a).bind(&token).fetch_optional(db()).await?;
+    type L = (i64, String, String, Option<chrono::DateTime<chrono::Utc>>);
+    let listing: Option<L> = sqlx::query_as(&format!("select l.id, l.seller, l.price, l.expires_at from nft_listings l where l.nft = $1 and l.token_id = $2 and {LIVE} order by l.id desc limit 1"))
+        .bind(&a)
+        .bind(&token)
+        .fetch_optional(db())
+        .await?;
+    type O = (i64, String, String, Option<chrono::DateTime<chrono::Utc>>);
+    let offers: Vec<O> = sqlx::query_as("select id, buyer, amount, expires_at from nft_offers where nft = $1 and token_id = $2 and state = 'active' and (expires_at is null or expires_at > now()) order by amount::numeric desc")
+        .bind(&a)
+        .bind(&token)
+        .fetch_all(db())
+        .await?;
+    Ok(json!({
+        "collection": collection_json(col),
+        "tokenId": token,
+        "owner": owner,
+        "meta": token_meta(&a, &token).await.unwrap_or(Value::Null),
+        "listing": listing.map(|(id, seller, price, exp)| json!({ "id": id, "seller": seller, "price": price, "expiresAt": exp.map(crate::public::iso) })),
+        "offers": offers.into_iter().map(|(id, buyer, amount, exp)| json!({ "id": id, "buyer": buyer, "amount": amount, "expiresAt": exp.map(crate::public::iso) })).collect::<Vec<_>>(),
+        "collectionOffers": collection_offers(&a).await?,
+        "activity": activity_feed(Some(&a), Some(&token), 50).await?,
+    }))
+}
+
 /// A person's NFTs and market activity, by the wallet holding their Agent ID.
 pub async fn mine(account: &str) -> Result<Value> {
     let Some(wallet) = crate::points_chain::wallet_for(account).await? else {
-        return Ok(json!({ "wallet": null, "needsAgentId": true, "tokens": [], "offers": [] }));
+        return Ok(json!({ "wallet": null, "needsAgentId": true, "tokens": [], "offers": [], "listings": [], "collectionOffers": [] }));
     };
-    let tokens: Vec<(String, String, Option<String>)> = sqlx::query_as("select t.collection, t.token_id, c.name from nft_tokens t left join nft_collections c on c.address = t.collection where t.owner = $1 order by t.updated_at desc limit 500").bind(&wallet).fetch_all(db()).await?;
+    let tokens: Vec<(String, String, Option<String>, Option<String>)> = sqlx::query_as(
+        "select t.collection, t.token_id, c.name, coalesce(m.image, d.image) from nft_tokens t left join nft_collections c on c.address = t.collection left join nft_drafts d on d.id = c.draft
+         left join nft_token_meta m on m.collection = t.collection and m.token_id = t.token_id where t.owner = $1 order by t.updated_at desc limit 500",
+    )
+    .bind(&wallet)
+    .fetch_all(db())
+    .await?;
     let offers: Vec<(i64, String, String, String)> = sqlx::query_as("select id, nft, token_id, amount from nft_offers where buyer = $1 and state = 'active' order by id desc").bind(&wallet).fetch_all(db()).await?;
-    let mut listed: Vec<(i64, String, String, String)> = sqlx::query_as("select id, nft, token_id, price from nft_listings where seller = $1 and state = 'active' order by id desc").bind(&wallet).fetch_all(db()).await?;
-    listed.truncate(200);
+    let listed: Vec<(i64, String, String, String)> = sqlx::query_as("select id, nft, token_id, price from nft_listings where seller = $1 and state = 'active' order by id desc limit 200").bind(&wallet).fetch_all(db()).await?;
+    let col_offers: Vec<(i64, String, String, i32)> =
+        sqlx::query_as("select id, nft, price, remaining from nft_collection_offers where buyer = $1 and state = 'active' and remaining > 0 order by id desc").bind(&wallet).fetch_all(db()).await?;
     Ok(json!({
         "wallet": wallet,
-        "tokens": tokens.into_iter().map(|(c, id, name)| json!({ "collection": c, "tokenId": id, "name": name })).collect::<Vec<_>>(),
+        "tokens": tokens.into_iter().map(|(c, id, name, image)| json!({ "collection": c, "tokenId": id, "name": name, "image": image })).collect::<Vec<_>>(),
         "offers": offers.into_iter().map(|(id, nft, token, amount)| json!({ "id": id, "nft": nft, "tokenId": token, "amount": amount })).collect::<Vec<_>>(),
         "listings": listed.into_iter().map(|(id, nft, token, price)| json!({ "id": id, "nft": nft, "tokenId": token, "price": price })).collect::<Vec<_>>(),
+        "collectionOffers": col_offers.into_iter().map(|(id, nft, price, left)| json!({ "id": id, "nft": nft, "price": price, "remaining": left })).collect::<Vec<_>>(),
     }))
 }

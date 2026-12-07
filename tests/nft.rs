@@ -89,8 +89,8 @@ async fn collections_market_and_calls() {
     assert_eq!(o["collections"][0]["image"], "https://example.com/orb.png", "from its draft");
     assert_eq!(o["collections"][0]["minted"], 2);
     assert_eq!(o["listings"].as_array().unwrap().len(), 1);
-    let one = nft::collection(&format!("{col:#x}")).await.unwrap();
-    assert_eq!(one["tokens"].as_array().unwrap().len(), 2);
+    let one = nft::items(&format!("{col:#x}"), "all", "id", 0, 10).await.unwrap();
+    assert_eq!(one.as_array().unwrap().len(), 2);
 
     // buying builds a call with the listing's price
     let buy = nft::call(person, &json!({ "action": "buy", "id": 1 })).await.unwrap();
@@ -107,9 +107,48 @@ async fn collections_market_and_calls() {
     nft::ingest(&log(nft::market().unwrap(), offer.encode_log_data(), 7)).await.unwrap();
     assert_eq!(nft::collection(&format!("{col:#x}")).await.unwrap()["offers"][0]["amount"], "50000000000000000");
 
+    // ---------- marketplace pages: stats, items, sweep, collection offers, outside collections ----------
+    let market = nft::market().unwrap();
+    // the buyer lists token 2 after it reaches them
+    let t2 = INftCollection::Transfer { from: w, to: b, tokenId: U256::from(2) };
+    nft::ingest(&log(col, t2.encode_log_data(), 8)).await.unwrap();
+    let relist = INftMarket::Listed { id: U256::from(2), seller: b, nft: col, tokenId: U256::from(2), price: U256::from(2u64 * 10u64.pow(17)), expiresAt: 0 };
+    nft::ingest(&log(market, relist.encode_log_data(), 9)).await.unwrap();
+    let c2 = nft::collection(&format!("{col:#x}")).await.unwrap();
+    assert_eq!(c2["stats"]["floor"], "200000000000000000", "floor: the cheapest live listing");
+    assert_eq!(c2["stats"]["volume"], "100000000000000000", "volume: the one sale");
+    assert_eq!(c2["stats"]["sales"], 1);
+    assert_eq!(c2["activity"][0]["event"], "sale");
+    let sweep = nft::call(person, &json!({ "action": "sweep", "collection": format!("{col:#x}"), "count": 5 })).await.unwrap();
+    assert_eq!((sweep["value"].as_str(), sweep["listings"].as_array().unwrap().len()), (Some("200000000000000000"), 1), "the cheapest, paid together");
+    assert!(nft::call(person, &json!({ "action": "sweep", "collection": format!("{col:#x}"), "maxPrice": "0.1" })).await.is_err(), "nothing at that price");
+    let bulk = nft::call(person, &json!({ "action": "listMany", "items": [{ "collection": format!("{col:#x}"), "tokenId": "1", "price": "0.3" }] })).await.unwrap();
+    assert!(bulk["what"].as_str().unwrap().contains("List 1 NFTs"));
+    let co = INftMarket::CollectionOfferMade { id: U256::from(1), buyer: w, nft: col, price: U256::from(5u64 * 10u64.pow(16)), quantity: 2, expiresAt: 0 };
+    nft::ingest(&log(market, co.encode_log_data(), 10)).await.unwrap();
+    let accepted = INftMarket::CollectionOfferAccepted { id: U256::from(1), seller: b, buyer: w, nft: col, tokenId: U256::from(2), price: U256::from(5u64 * 10u64.pow(16)), fee: U256::ZERO, royalty: U256::ZERO };
+    nft::ingest(&log(market, accepted.encode_log_data(), 11)).await.unwrap();
+    assert!(!nft::ingest(&log(market, accepted.encode_log_data(), 11)).await.unwrap(), "once");
+    let c3 = nft::collection(&format!("{col:#x}")).await.unwrap();
+    assert_eq!(c3["collectionOffers"][0]["remaining"], 1);
+    assert_eq!(c3["stats"]["bestOffer"], "50000000000000000");
+    assert_eq!(c3["stats"]["floor"], Value::Null, "selling to the offer ended the listing");
+    let items = nft::items(&format!("{col:#x}"), "all", "id", 0, 10).await.unwrap();
+    assert_eq!(items.as_array().unwrap().len(), 2);
+    let it = nft::item(&format!("{col:#x}"), "2").await.unwrap();
+    assert_eq!(it["owner"].as_str().unwrap(), wallet, "bought back by the offer");
+    assert_eq!(it["meta"]["image"], "https://example.com/orb.png", "a launchpad collection's own picture");
+    // any ERC-721 can be listed: an outside collection shows up
+    let outside: Address = "0x00000000000000000000000000000000000e0001".parse().unwrap();
+    let ext = INftMarket::Listed { id: U256::from(3), seller: b, nft: outside, tokenId: U256::from(77), price: U256::from(10u64.pow(18)), expiresAt: 0 };
+    nft::ingest(&log(market, ext.encode_log_data(), 12)).await.unwrap();
+    let found = nft::collections_view(Some(&format!("{outside:#x}")), "new", 10).await.unwrap();
+    assert_eq!(found[0]["kind"], "external");
+    assert_eq!(found[0]["stats"]["listed"], 1);
+
     // ---------- points: making a collection, minting and selling ----------
     orvyn_core::points::award().await.unwrap();
     let kinds: Vec<(String, i64)> = sqlx::query_as("select kind, count(*) from points_ledger where account = $1 and kind in ('nft', 'collection') group by kind order by kind").bind(person).fetch_all(db).await.unwrap();
-    assert_eq!(kinds, [("collection".to_string(), 1), ("nft".to_string(), 2)], "a mint and a sale");
+    assert_eq!(kinds, [("collection".to_string(), 1), ("nft".to_string(), 3)], "a mint, a sale and a buy");
     let _: Value = json!(null);
 }
