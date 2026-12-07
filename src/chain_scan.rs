@@ -56,7 +56,7 @@ pub async fn logs(name: &str, addresses: &[Address], topics: &[B256], start: u64
         }
         let to = (from + range - 1).min(head);
         let filter = Filter::new().address(addresses.to_vec()).event_signature(topics.to_vec()).from_block(from).to_block(to);
-        match evm::bsc().get_logs(&filter).await {
+        match evm::bsc_logs().get_logs(&filter).await {
             Ok(mut l) => {
                 out.append(&mut l);
                 reached = to;

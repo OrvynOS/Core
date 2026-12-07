@@ -161,6 +161,21 @@ pub fn bsc() -> DynProvider {
     provider("bsc").expect("bsc")
 }
 
+/// A BNB Chain client for event logs (eth_getLogs). BNB Chain's own public nodes (bsc-dataseed)
+/// refuse eth_getLogs ("limit exceeded", for any range), so logs come from BSC_LOGS_RPC_URL, or
+/// PublicNode when the main RPC is bsc-dataseed.
+pub fn bsc_logs() -> DynProvider {
+    static LOGS: OnceLock<DynProvider> = OnceLock::new();
+    LOGS.get_or_init(|| {
+        let main = rpc_url("bsc");
+        let url = std::env::var("BSC_LOGS_RPC_URL").ok().filter(|v| !v.trim().is_empty()).unwrap_or_else(|| {
+            if main.contains("bsc-dataseed") || main.is_empty() { "https://bsc-rpc.publicnode.com".to_string() } else { main.clone() }
+        });
+        ProviderBuilder::new().connect_http(url.trim().parse().expect("BSC logs RPC URL")).erased()
+    })
+    .clone()
+}
+
 sol! {
     #[sol(rpc)]
     interface IERC20 {
