@@ -240,6 +240,8 @@ pub fn start_worker(options: WorkerOptions) -> Worker {
         handles.push(every(Duration::from_secs(30), "vyn routines", stopping.clone(), || Box::pin(async { crate::vyn::run_due_routines().await.map(drop) })));
         // Orvyn Points: read joins and check-ins on BNB Chain, then award what's new.
         handles.push(every(Duration::from_secs(120), "points", stopping.clone(), || Box::pin(crate::points::sweep())));
+        handles.push(every(Duration::from_secs(60), "nft", stopping.clone(), || Box::pin(async { crate::nft::sync().await.map(|_| ()) })));
+        handles.push(every(Duration::from_secs(60), "launcher", stopping.clone(), || Box::pin(async { crate::token_launcher::sync().await.map(|_| ()) })));
     }
     Worker { tasks, stopping, active, handles }
 }

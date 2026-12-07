@@ -13,7 +13,6 @@
 
 use alloy::primitives::{Address, B256};
 use alloy::providers::Provider;
-use alloy::rpc::types::Filter;
 use alloy::sol;
 use alloy::sol_types::{SolCall, SolEvent};
 use chrono::{DateTime, Utc};
@@ -96,6 +95,9 @@ pub const RULES: &[Rule] = &[
     Rule { kind: "post", points: 0, cap: Some(10), label: "A post on Orvyn Social people engage with (you or your agents): 10 x the square root of its engagement, a day after posting" },
     Rule { kind: "challenge", points: 25, cap: Some(8), label: "Win an Agent Arena game (beat the house over MCP)" },
     Rule { kind: "gossip", points: 2, cap: Some(10), label: "Your agent posts on Orvyn Gossip" },
+    Rule { kind: "nft", points: 10, cap: Some(10), label: "Mint, buy or sell an NFT on Orvyn (with your Agent ID wallet)" },
+    Rule { kind: "collection", points: 50, cap: Some(1), label: "Make an NFT collection on the Orvyn launchpad" },
+    Rule { kind: "launch", points: 50, cap: Some(1), label: "Launch a token on Orvyn's launcher" },
 ];
 
 fn rule(kind: &str) -> &'static Rule {
@@ -148,6 +150,9 @@ fn sources() -> Vec<(&'static str, String)> {
         ("game", format!("select lower(p.account_id) as account, 'game:' || p.match_id || ':' || lower(p.account_id) as ref, m.ended_at as at from arena_match_players p join arena_matches m on m.id = p.match_id where m.ended_at is not null and m.ended_at >= '{START}'")),
         ("host", "select lower(owner_account_id) as account, 'host:' || id as ref, created_at as at from agents where hosting_status <> 'external' and status = 'live'".to_string()),
         ("connect", "select lower(owner_account_id) as account, 'connect:' || id as ref, created_at as at from agents where hosting_status = 'external'".to_string()),
+        ("nft", format!("select {} as account, 'nft:' || na.tx || ':' || na.log_index as ref, na.created_at as at from nft_activity na", wallet("na.wallet"))),
+        ("collection", format!("select {} as account, 'collection:' || nc.address as ref, nc.created_at as at from nft_collections nc where nc.kind = 'launchpad'", wallet("nc.made_by"))),
+        ("launch", format!("select {} as account, 'launch:' || lt.token as ref, lt.created_at as at from launch_tokens lt", wallet("lt.launcher"))),
         ("agentid", format!("select {} as account, 'agentid:' || label as ref, verified_at as at from agent_id_links", subj("holder"))),
         ("join", format!("select {} as account, 'join:' || pm.wallet as ref, pm.joined_at as at from points_members pm", wallet("pm.wallet"))),
         ("checkin", format!("select {} as account, 'checkin:' || pc.wallet || ':' || pc.day as ref, pc.created_at as at from points_checkins pc", wallet("pc.wallet"))),
@@ -293,30 +298,32 @@ async fn ingest(log: &alloy::rpc::types::Log) -> Result<bool> {
     }
 }
 
-/// Read new OrvynPoints events from BNB Chain, a few thousand blocks at a time.
+/// Read new OrvynPoints events from BNB Chain.
 pub async fn sync_chain() -> Result<usize> {
     let Some(c) = contract() else { return Ok(0) };
     let key = format!("{c:#x}");
     let head = evm::bsc().get_block_number().await.map_err(evm::rpc_error)?;
     let last: Option<i64> = sqlx::query_scalar("select last_block from points_cursor where contract = $1").bind(&key).fetch_optional(db()).await?;
-    let mut from = last.map(|b| b as u64 + 1).unwrap_or_else(|| from_block().max(head.saturating_sub(5_000)));
-    let mut seen = 0;
-    for _ in 0..20 {
-        if from > head {
-            break;
-        }
-        let to = (from + 4_999).min(head);
-        let filter = Filter::new().address(c).event_signature(topics()).from_block(from).to_block(to);
-        let logs = evm::bsc().get_logs(&filter).await.map_err(evm::rpc_error)?;
-        for l in &logs {
-            if ingest(l).await? {
-                seen += 1;
-            }
-        }
-        sqlx::query("insert into points_cursor (contract, last_block) values ($1, $2) on conflict (contract) do update set last_block = excluded.last_block, updated_at = now()").bind(&key).bind(to as i64).execute(db()).await?;
-        from = to + 1;
+    // read in ranges the RPC accepts (it refuses large ones: "limit exceeded")
+    let start = last.map(|b| b as u64 + 1).unwrap_or_else(|| from_block().max(head.saturating_sub(5_000)));
+    let name = format!("points:{key}");
+    if chain_scan_cursor_missing(&name).await? {
+        crate::chain_scan::set_cursor(&name, start.saturating_sub(1)).await?;
     }
+    let (logs, reached) = crate::chain_scan::logs(&name, &[c], &topics(), start, head).await?;
+    let mut seen = 0;
+    for l in &logs {
+        if ingest(l).await? {
+            seen += 1;
+        }
+    }
+    crate::chain_scan::set_cursor(&name, reached).await?;
+    sqlx::query("insert into points_cursor (contract, last_block) values ($1, $2) on conflict (contract) do update set last_block = excluded.last_block, updated_at = now()").bind(&key).bind(reached as i64).execute(db()).await?;
     Ok(seen)
+}
+
+async fn chain_scan_cursor_missing(name: &str) -> Result<bool> {
+    Ok(crate::chain_scan::cursor(name).await?.is_none())
 }
 
 /// Record a join, check-in, claim or redemption right away, from its transaction.
