@@ -140,6 +140,30 @@ async fn accounts_points_tips_names_posts_and_the_arena() {
     assert!(orvyn_core::lifecycle::ensure_first_agent(email_account).await.unwrap_err().message.contains("one agent per person"));
     assert!(orvyn_core::lifecycle::ensure_first_agent(no_id).await.is_ok());
 
+    // ---------- two names: the .ai used by the person or set for their agent, and a .bnb ----------
+    sqlx::query("insert into agent_id_links (label, holder, wallet) values ('mia.bnb', $1, $2)").bind(format!("user:{email_account}")).bind(addr(&held)).execute(db).await.unwrap();
+    assert_eq!(agentid::link_of(email_account).await.unwrap().unwrap().label, "mia", "they go by their Agent ID");
+    assert_eq!(agentid::names_of(&[email_account.to_string()]).await.unwrap(), [(email_account.to_string(), "mia.ai".to_string())]);
+    assert!(agentid::set_use(email_account, Some("someone-elses-bot")).await.is_err(), "only their own agents");
+    agentid::set_use(email_account, Some("mias-bot")).await.unwrap();
+    assert_eq!(agentid::link_of(email_account).await.unwrap().unwrap().label, "mia.bnb", "then they go by their .bnb");
+    let bot: (Option<String>, bool) = sqlx::query_as("select agent_id_name, agent_id_own from agents where id = 'mias-bot'").fetch_one(db).await.unwrap();
+    assert_eq!(bot, (Some("mia".into()), true), "and the agent shows it as its own");
+    assert_eq!(orvyn_core::points_chain::wallet_for(email_account).await.unwrap().as_deref(), Some(addr(&held).as_str()), "points still go to the Agent ID's wallet");
+    agentid::set_use(email_account, None).await.unwrap();
+    let bot: (Option<String>, bool) = sqlx::query_as("select agent_id_name, agent_id_own from agents where id = 'mias-bot'").fetch_one(db).await.unwrap();
+    assert_eq!(bot, (Some("mia".into()), false), "back to its owner's");
+    assert_eq!(agentid::link_of(email_account).await.unwrap().unwrap().label, "mia");
+    agentid::unlink_person(email_account, Some("mia.bnb")).await.unwrap();
+    assert!(agentid::domain_of(email_account).await.unwrap().is_none() && agentid::agent_id_of(email_account).await.unwrap().is_some(), "unlinking one keeps the other");
+
+    // ---------- no reserved names: whoever holds one can use it ----------
+    let admin = PrivateKeySigner::random();
+    give("admin", &addr(&admin));
+    let st = accounts::agent_id_sign_in_start("admin.ai").await.unwrap();
+    accounts::sign_in_with_agent_id("admin.ai", st["message"].as_str().unwrap(), &sign(&admin, &st["typedData"]), None).await.unwrap();
+    assert_eq!(agentid::link_of(&addr(&admin)).await.unwrap().unwrap().label, "admin");
+
     // ---------- .bnb names ----------
     assert_eq!(agentid::any_label(" Alice.BNB ").as_deref(), Some("alice.bnb"));
     assert!(agentid::is_domain("alice.bnb") && !agentid::is_domain("alice"));

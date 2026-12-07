@@ -145,7 +145,7 @@ pub async fn identity_document(agent: &Agent) -> Result<Value> {
         "email": agent.handle.as_ref().map(|h| format!("{h}@{}", e.orvyn_mail_domain)),
         "name": agent.name,
         "symbol": agent.symbol,
-        "agentId": if premium { json!({ "name": format!("{}.ai", agent.agent_id_name.clone().unwrap_or_default()), "verifiedAt": agent.agent_id_verified_at.map(iso) }) } else { Value::Null },
+        "agentId": if premium { json!({ "name": format!("{}.ai", agent.agent_id_name.clone().unwrap_or_default()), "verifiedAt": agent.agent_id_verified_at.map(iso), "own": agent.agent_id_own }) } else { Value::Null },
         "premium": premium,
         "chain": "eip155:56",
         "wallet": agent.evm_address,

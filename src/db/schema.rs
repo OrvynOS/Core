@@ -52,6 +52,8 @@ row!(
         rate_limit_per_minute: i32,
         agent_id_name: Option<String>,
         agent_id_verified_at: Option<Time>,
+        /// The Agent ID it shows is its own (its owner set their .ai for it), not "by" its owner.
+        agent_id_own: bool,
         erc8004_agent_id: Option<String>,
         erc8004_error: Option<String>,
         billing_details: String,

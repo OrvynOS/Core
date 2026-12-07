@@ -1,8 +1,9 @@
 //! Binance Agent ID (`<name>.ai`) on BNB Smart Chain: an ERC-721 whose token id is
 //! `uint256(keccak256(name))`. It's a person's identity: Binance gives one per user, in their Agentic
-//! Wallet. A person links theirs as their Orvyn ID, and every agent they own shows it as verified
-//! ("by alice.ai"): `agents.agent_id_name` is a copy of the owner's, kept in step here. Agents
-//! don't link Agent IDs of their own, and nothing on Orvyn is gated on one. Binance keeps Agent IDs in people's Agentic Wallets, which
+//! Wallet. A person links theirs, and either uses it as their Orvyn ID (every agent they own shows it
+//! as verified, "by alice.ai") or sets it for one of their agents, which then shows it as its own while
+//! the person goes by their .eth or .bnb name. `agents.agent_id_name` is kept in step here. Agents
+//! don't link Agent IDs themselves, and nothing on Orvyn is gated on one. Binance keeps Agent IDs in people's Agentic Wallets, which
 //! sign EIP-712 data only, so the wallet that holds one proves it that way (`agent_id_proof`).
 
 use alloy::primitives::{keccak256, Address, U256};
@@ -92,7 +93,9 @@ pub async fn handle_free_of_agent_id(handle: &str, wallets: &[String]) -> bool {
 // signature, checked on Ethereum, even when the addresses are the same. For the same reason, it's
 // only still theirs while the wallet that signed owns it.
 //
-// A name is linked to one person or one agent at a time (agent_id_links: the name is its key).
+// A name is linked to one person at a time (agent_id_links: the name is its key), and a person has at
+// most one Agent ID and one .eth or .bnb name (`domain`). No name is reserved: whoever holds it can
+// use it.
 // It can be linked elsewhere once it's unlinked, or once it has moved to a wallet that isn't the
 // linked person's or agent's. Who holds it is read from the chain on linking and every hour after.
 //
@@ -115,7 +118,15 @@ pub struct Link {
     /// Proved by the wallet that holds it, which needn't be the person's or agent's own: it stays
     /// linked while that wallet holds it.
     pub agentic: bool,
+    /// For an Agent ID: the agent its person set it for (None: the person uses it).
+    pub for_agent: Option<String>,
 }
+
+const COLS: &str = "label, holder, wallet, agentic, for_agent";
+
+/// The links a person goes by: their Agent ID unless they set it for an agent that's still theirs,
+/// and their .eth or .bnb name. (`l` is agent_id_links; `order by domain` puts the Agent ID first.)
+const SHOWN: &str = "(l.domain or l.for_agent is null or not exists (select 1 from agents a where a.id = l.for_agent and lower(a.owner_account_id) = substr(l.holder, 6)))";
 
 /// An ENS (.eth) or .bnb name: a person's Orvyn ID, but not an Agent ID.
 pub fn is_domain(label: &str) -> bool {
@@ -160,15 +171,27 @@ fn user(account: &str) -> String {
     format!("user:{}", account.to_lowercase())
 }
 
-/// The Agent ID linked to a person.
+/// The name a person goes by (their Orvyn ID): their Agent ID, unless they set it for one of their
+/// agents, or else their .eth or .bnb name.
 pub async fn link_of(account: &str) -> Result<Option<Link>> {
-    Ok(sqlx::query_as("select label, holder, wallet, agentic from agent_id_links where holder = $1").bind(user(account)).fetch_optional(db()).await?)
+    Ok(sqlx::query_as(&format!("select {COLS} from agent_id_links l where holder = $1 and {SHOWN} order by domain limit 1")).bind(user(account)).fetch_optional(db()).await?)
 }
 
-/// Accounts' linked names ("alice.ai" or "alice.eth"), for showing who's who.
+/// A person's Agent ID (.ai), whoever uses it: its wallet claims their points and gets their tips.
+pub async fn agent_id_of(account: &str) -> Result<Option<Link>> {
+    Ok(sqlx::query_as(&format!("select {COLS} from agent_id_links where holder = $1 and not domain")).bind(user(account)).fetch_optional(db()).await?)
+}
+
+/// A person's .eth or .bnb name.
+pub async fn domain_of(account: &str) -> Result<Option<Link>> {
+    Ok(sqlx::query_as(&format!("select {COLS} from agent_id_links where holder = $1 and domain")).bind(user(account)).fetch_optional(db()).await?)
+}
+
+/// The names accounts go by ("alice.ai", "alice.eth" or "alice.bnb"), for showing who's who.
 pub async fn names_of(accounts: &[String]) -> Result<Vec<(String, String)>> {
     let holders: Vec<String> = accounts.iter().map(|a| user(a)).collect();
-    let rows: Vec<(String, String)> = sqlx::query_as("select substr(holder, 6), label from agent_id_links where holder = any($1)").bind(&holders).fetch_all(db()).await?;
+    let rows: Vec<(String, String)> =
+        sqlx::query_as(&format!("select distinct on (holder) substr(holder, 6), label from agent_id_links l where holder = any($1) and {SHOWN} order by holder, domain")).bind(&holders).fetch_all(db()).await?;
     Ok(rows.into_iter().map(|(a, l)| (a, full_name(&l))).collect())
 }
 
@@ -208,19 +231,57 @@ async fn remove(tx: &mut sqlx::PgConnection, label: &str, holder: &str) -> Resul
         sqlx::query("update agents set agent_id_name = null, agent_id_verified_at = null where id = $1 and lower(agent_id_name) = $2").bind(id).bind(label).execute(&mut *tx).await?;
     } else if let Some(account) = holder.strip_prefix("user:") {
         crate::arena::release_handle(&mut *tx, label, Some(account)).await?;
-        sync_agents(&mut *tx, account, None).await?;
+        refresh(&mut *tx, account).await?;
     }
     Ok(true)
 }
 
-/// Every agent a person owns shows their Agent ID (or none). ENS names aren't Agent IDs.
-async fn sync_agents(tx: &mut sqlx::PgConnection, account: &str, label: Option<&str>) -> Result<()> {
-    let label = label.filter(|l| !is_domain(l));
-    sqlx::query("update agents set agent_id_name = $2, agent_id_verified_at = case when $2::text is null then null else now() end where lower(owner_account_id) = $1")
-        .bind(account.to_lowercase())
-        .bind(label)
+/// After a person's names change: their agents show their Agent ID (all of them, "by alice.ai", or
+/// only the one it's set for, as its own), and their game and Social handles follow the name they go by.
+pub(crate) async fn refresh(tx: &mut sqlx::PgConnection, account: &str) -> Result<()> {
+    let account = account.to_lowercase();
+    sqlx::query("update agents set agent_id_name = null, agent_id_verified_at = null, agent_id_own = false where lower(owner_account_id) = $1 and (agent_id_name is not null or agent_id_own)")
+        .bind(&account)
         .execute(&mut *tx)
         .await?;
+    sqlx::query(
+        "update agents a set agent_id_name = l.label, agent_id_verified_at = now(), agent_id_own = (l.for_agent is not null)
+         from agent_id_links l where l.holder = 'user:' || $1 and not l.domain and lower(a.owner_account_id) = $1 and (l.for_agent is null or l.for_agent = a.id)",
+    )
+    .bind(&account)
+    .execute(&mut *tx)
+    .await?;
+    if let Some(shown) = shown_label(&mut *tx, &account, false).await? {
+        crate::arena::take_handle(&mut *tx, &shown, &account).await?;
+        crate::social::follow_name(&mut *tx, &account, &shown).await?;
+    }
+    Ok(())
+}
+
+/// The name a person goes by, on the caller's connection (`lock`: and hold it for the transaction).
+pub(crate) async fn shown_label(db: &mut sqlx::PgConnection, account: &str, lock: bool) -> Result<Option<String>> {
+    let lock = if lock { " for update of l" } else { "" };
+    Ok(sqlx::query_scalar(&format!("select label from agent_id_links l where holder = 'user:' || lower($1) and {SHOWN} order by domain limit 1{lock}")).bind(account).fetch_optional(&mut *db).await?)
+}
+
+/// Who uses a person's Agent ID: themselves (None) or one of their agents.
+pub async fn set_use(account: &str, agent: Option<&str>) -> Result<()> {
+    let account = account.to_lowercase();
+    let mut tx = db().begin().await?;
+    let label: Option<String> = sqlx::query_scalar("select label from agent_id_links where holder = $1 and not domain for update").bind(user(&account)).fetch_optional(&mut *tx).await?;
+    let label = label.ok_or_else(|| Error::invalid("Link your Binance Agent ID (.ai) first."))?;
+    if let Some(id) = agent {
+        let theirs: bool = sqlx::query_scalar("select exists (select 1 from agents where id = $1 and lower(owner_account_id) = $2)").bind(id).bind(&account).fetch_one(&mut *tx).await?;
+        if !theirs {
+            return Err(Error::forbidden("That isn't one of your agents."));
+        }
+    }
+    sqlx::query("update agent_id_links set for_agent = $2 where label = $1").bind(&label).bind(agent).execute(&mut *tx).await?;
+    refresh(&mut tx, &account).await?;
+    tx.commit().await?;
+    if let Some(id) = agent {
+        note(id, &format!("Its owner set their Binance Agent ID {label}.ai for it.")).await;
+    }
     Ok(())
 }
 
@@ -233,7 +294,7 @@ async fn put_link(tx: &mut sqlx::PgConnection, label: &str, holder: &str, owner:
     for l in &locks {
         sqlx::query("select pg_advisory_xact_lock(hashtextextended($1, 0))").bind(l).execute(&mut *tx).await?;
     }
-    let existing: Option<Link> = sqlx::query_as("select label, holder, wallet, agentic from agent_id_links where label = $1").bind(label).fetch_optional(&mut *tx).await?;
+    let existing: Option<Link> = sqlx::query_as(&format!("select {COLS} from agent_id_links where label = $1")).bind(label).fetch_optional(&mut *tx).await?;
     if let Some(link) = existing.filter(|l| l.holder != holder) {
         if still_theirs(&mut *tx, &link, owner).await? {
             let whose = if link.holder.starts_with("agent:") { "an agent" } else { "another account" };
@@ -241,8 +302,8 @@ async fn put_link(tx: &mut sqlx::PgConnection, label: &str, holder: &str, owner:
         }
         remove(&mut *tx, label, &link.holder).await?;
     }
-    // whatever they had linked before
-    let before: Option<String> = sqlx::query_scalar("select label from agent_id_links where holder = $1 and label <> $2").bind(holder).bind(label).fetch_optional(&mut *tx).await?;
+    // what they had linked before of the same kind (an Agent ID, or a .eth or .bnb name)
+    let before: Option<String> = sqlx::query_scalar("select label from agent_id_links where holder = $1 and label <> $2 and domain = $3").bind(holder).bind(label).bind(is_domain(label)).fetch_optional(&mut *tx).await?;
     if let Some(before) = before {
         remove(&mut *tx, &before, holder).await?;
     }
@@ -259,21 +320,10 @@ async fn put_link(tx: &mut sqlx::PgConnection, label: &str, holder: &str, owner:
     Ok(())
 }
 
-/// Names that could pass for Orvyn or its staff can't be a person's (Orvyn's own name is orvyn.ai).
-fn allowed(label: &str) -> Result<()> {
-    if crate::arena::reserved(label.trim_end_matches(".eth")) && full_name(label) != ORVYN_AGENT_ID {
-        return Err(Error::invalid(format!("{} can't be used as an Orvyn ID.", full_name(label))));
-    }
-    Ok(())
-}
-
-/// Link a name to a person: it becomes their Orvyn ID. `owner`: the wallet that holds it, which
-/// they've proved is theirs.
+/// Link a name to a person. `owner`: the wallet that holds it, which they've proved is theirs.
 pub(crate) async fn put_person(tx: &mut sqlx::PgConnection, label: &str, account: &str, owner: &str, agentic: bool) -> Result<()> {
-    allowed(label)?;
     put_link(&mut *tx, label, &user(account), owner, agentic).await?;
-    crate::arena::take_handle(&mut *tx, label, account).await?;
-    sync_agents(&mut *tx, account, Some(label)).await
+    refresh(&mut *tx, account).await
 }
 
 fn link_message(label: &str, account: &str, wallet: &str, nonce: &str, issued_at: &str) -> String {
@@ -301,7 +351,6 @@ async fn held(name: &str) -> Result<(String, String)> {
             "Enter an Agent ID like alice.ai."
         })
     })?;
-    allowed(&label)?;
     match owner_of(&label).await? {
         Some(owner) => Ok((label, format!("{owner:#x}"))),
         None if is_domain(&label) => Err(Error::invalid(format!("{label} doesn't have an owner right now: it isn't registered, it has expired, or it's being upgraded to ENSv2."))),
@@ -356,7 +405,7 @@ pub async fn link_person(account: &str, name: &str, proof: Option<(&str, &str)>,
         proved(&mut tx, &r, signature, recovery).await?;
         put_person(&mut tx, &label, &account, &wallet, true).await?;
         tx.commit().await?;
-        return Ok(Link { label, holder: user(&account), wallet, agentic: true });
+        return Ok(Link { label, holder: user(&account), wallet, agentic: true, for_agent: None });
     }
     let mut nonce = None;
     if is_domain(&label) {
@@ -387,31 +436,29 @@ pub async fn link_person(account: &str, name: &str, proof: Option<(&str, &str)>,
     }
     put_person(&mut tx, &label, &account, &wallet, false).await?;
     tx.commit().await?;
-    Ok(Link { label, holder: user(&account), wallet, agentic: false })
+    Ok(Link { label, holder: user(&account), wallet, agentic: false, for_agent: None })
 }
 
-/// Unlink whatever is linked to a person or an agent ("user:<account>" or "agent:<id>").
-pub async fn unlink(holder: &str) -> Result<()> {
+/// Unlink a person's name (Some), or all of them (None).
+pub async fn unlink_person(account: &str, name: Option<&str>) -> Result<()> {
+    let holder = user(account);
+    let label = match name.map(str::trim).filter(|n| !n.is_empty()) {
+        Some(n) => Some(any_label(n).ok_or_else(|| Error::invalid("Which name? Like alice.ai, alice.eth or alice.bnb."))?),
+        None => None,
+    };
     let mut tx = db().begin().await?;
-    let label: Option<String> = sqlx::query_scalar("select label from agent_id_links where holder = $1 for update").bind(holder).fetch_optional(&mut *tx).await?;
-    if let Some(label) = &label {
-        remove(&mut tx, label, holder).await?;
+    let labels: Vec<String> = sqlx::query_scalar("select label from agent_id_links where holder = $1 and ($2::text is null or label = $2) for update").bind(&holder).bind(&label).fetch_all(&mut *tx).await?;
+    for label in &labels {
+        remove(&mut tx, label, &holder).await?;
     }
     tx.commit().await?;
-    if let (Some(label), Some(id)) = (label, holder.strip_prefix("agent:")) {
-        note(id, &format!("{label}.ai was unlinked by its owner; badge removed.")).await;
-    }
     Ok(())
-}
-
-pub async fn unlink_person(account: &str) -> Result<()> {
-    unlink(&user(account)).await
 }
 
 /// Recheck people's names on chain, and unlink the ones that have moved away. An RPC failure changes
 /// nothing. (Agents' are rechecked by `recheck_agent_id`.)
 pub async fn recheck_people() -> Result<()> {
-    let rows: Vec<Link> = sqlx::query_as("select label, holder, wallet, agentic from agent_id_links where holder like 'user:%' and verified_at < now() - interval '1 hour' order by verified_at limit 200").fetch_all(db()).await?;
+    let rows: Vec<Link> = sqlx::query_as("select label, holder, wallet, agentic, for_agent from agent_id_links where holder like 'user:%' and verified_at < now() - interval '1 hour' order by verified_at limit 200").fetch_all(db()).await?;
     for link in rows {
         let Ok(owner) = owner_of(&link.label).await else { continue };
         let owner = owner.map(|o| format!("{o:#x}"));
@@ -451,7 +498,7 @@ pub fn owner_verified(agent: &Agent) -> bool {
     agent.agent_id_name.is_some() && agent.agent_id_verified_at.is_some()
 }
 
-/// The owner's Agent ID the agent shows ("alice.ai"), if they have one.
+/// The Agent ID the agent shows ("alice.ai"): its owner's, or its own if they set it for it.
 pub fn owner_agent_id(agent: &Agent) -> Option<String> {
     owner_verified(agent).then(|| format!("{}.ai", agent.agent_id_name.clone().unwrap_or_default()))
 }

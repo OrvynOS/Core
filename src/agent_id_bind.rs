@@ -143,7 +143,7 @@ async fn bind_finish(id: &str) -> Result<()> {
         // links it to the holder as a person, and shows it on all their agents
         agentid::put_person(&mut tx, &label, &holder, &holder, true).await?;
     } else {
-        sqlx::query("update agents set agent_id_name = $2, agent_id_verified_at = now() where id = $1").bind(&agent.id).bind(&label).execute(&mut *tx).await?;
+        agentid::refresh(&mut tx, &owner).await?;
     }
     sqlx::query("update agent_id_binds set status = 'bound', agent_id = $2, updated_at = now() where id = $1").bind(id).bind(&agent.id).execute(&mut *tx).await?;
     tx.commit().await?;

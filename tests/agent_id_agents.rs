@@ -61,7 +61,7 @@ async fn a_persons_agent_id_shows_on_all_their_agents() {
     assert_eq!(agentid::owner_agent_id(&load("theirs").await), None, "not someone else's agents");
 
     // the owner unlinks it: gone from all their agents
-    agentid::unlink_person(owner).await.unwrap();
+    agentid::unlink_person(owner, None).await.unwrap();
     assert!(!agentid::owner_verified(&load("bot").await) && !agentid::owner_verified(&load("bot-2").await));
 
 }

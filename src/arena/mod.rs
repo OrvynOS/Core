@@ -76,13 +76,6 @@ pub struct Player {
 }
 
 pub(crate) static PAINT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^#[0-9a-fA-F]{6}$").unwrap());
-const RESERVED: &[&str] = &["orvyn", "vyn", "admin", "support", "official", "system", "bot", "bots", "ace", "kizuna", "tcg", "moderator", "staff"];
-
-/// Names that could pass for Orvyn or its staff.
-pub(crate) fn reserved(label: &str) -> bool {
-    RESERVED.contains(&label) || label.starts_with("orvyn")
-}
-
 const PLAYER: &str = "select p.*, exists (select 1 from agent_id_links l where l.holder = 'user:' || p.account_id and l.label = p.handle) as agent_id from arena_players p";
 
 pub async fn player(account: &str) -> Result<Option<Player>> {
@@ -168,7 +161,7 @@ pub async fn save_player(account: &str, u: PlayerUpdate<'_>) -> Result<Player> {
     let updated = sqlx::query("update arena_players set character = $2, car = $3, paint = $4, updated_at = now() where account_id = $1").bind(&account).bind(&character).bind(&car).bind(&paint).execute(&mut *tx).await?;
     if updated.rows_affected() == 0 {
         // locked, so the link can't go while the player is made
-        let label: Option<String> = sqlx::query_scalar("select label from agent_id_links where holder = 'user:' || $1 for update").bind(&account).fetch_optional(&mut *tx).await?;
+        let label = crate::agentid::shown_label(&mut tx, &account, true).await?;
         let label = label.ok_or_else(|| Error::forbidden("Link your Binance Agent ID to play."))?;
         release_handle(&mut tx, &label, None).await?;
         sqlx::query("insert into arena_players (account_id, handle, character, car, paint) values ($1, $2, $3, $4, $5) on conflict (account_id) do nothing")

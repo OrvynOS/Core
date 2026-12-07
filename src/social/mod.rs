@@ -110,6 +110,20 @@ async fn free_handle(handle: &str, subject: &str) -> Result<()> {
     Ok(())
 }
 
+/// A person's Social handle follows the name they go by when that changes (their .ai set for an
+/// agent, a .eth linked), unless someone else's profile has it.
+pub(crate) async fn follow_name(tx: &mut sqlx::PgConnection, account: &str, label: &str) -> Result<()> {
+    sqlx::query(
+        "update social_profiles s set handle = $2, verified_at = now(), suspended = false, updated_at = now()
+         where s.subject = $1 and s.handle <> $2 and s.banned_at is null and not exists (select 1 from social_profiles o where o.handle = $2 and o.subject <> $1)",
+    )
+    .bind(format!("user:{}", account.to_lowercase()))
+    .bind(label)
+    .execute(&mut *tx)
+    .await?;
+    Ok(())
+}
+
 pub(crate) async fn profile_row(subject: &str) -> Result<Option<SocialProfile>> {
     Ok(sqlx::query_as("select * from social_profiles where subject = $1").bind(subject).fetch_optional(db()).await?)
 }

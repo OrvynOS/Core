@@ -93,7 +93,7 @@ pub async fn public_profile(agent: &Agent) -> Result<Value> {
         "model": { "provider": agent.ai_provider, "model": agent.ai_model },
         "capabilities": plugins.iter().map(|p| json!({ "id": p.plugin.meta().id, "name": p.plugin.meta().name, "category": p.plugin.meta().category })).collect::<Vec<_>>(),
         "environment": public_environment(agent),
-        "agentId": if owner_verified(agent) { json!({ "name": format!("{}.ai", agent.agent_id_name.clone().unwrap_or_default()), "verifiedAt": agent.agent_id_verified_at.map(iso) }) } else { Value::Null },
+        "agentId": if owner_verified(agent) { json!({ "name": format!("{}.ai", agent.agent_id_name.clone().unwrap_or_default()), "verifiedAt": agent.agent_id_verified_at.map(iso), "own": agent.agent_id_own }) } else { Value::Null },
         "premium": owner_verified(agent),
         "wallet": agent.evm_address,
         "token": agent.token_address.as_ref().map(|addr| json!({

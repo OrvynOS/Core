@@ -209,9 +209,13 @@ async fn ens_names_as_orvyn_ids() {
     ETH_ACCEPTS.store(false, Ordering::SeqCst);
     BSC_ACCEPTS.store(false, Ordering::SeqCst);
 
-    for (name, why) in [("orvyn.eth", "can't be used"), ("admin.eth", "can't be used"), ("pay.alice.eth", "Subnames"), ("аlice.eth", "other characters"), ("never-existed.eth", "doesn't have an owner")] {
-        set("orvyn", v2(&wallet));
-        set("admin", v2(&wallet));
+    // no name is reserved: whoever holds one can link it
+    set("orvyn", v2(&wallet));
+    set("admin", v2(&wallet));
+    for name in ["orvyn.eth", "admin.eth"] {
+        assert_eq!(agentid::link_start(&bob, name).await.unwrap()["name"], name);
+    }
+    for (name, why) in [("pay.alice.eth", "Subnames"), ("аlice.eth", "other characters"), ("never-existed.eth", "doesn't have an owner")] {
         let e = agentid::link_start(&bob, name).await.unwrap_err();
         assert!(e.message.contains(why), "{name}: {}", e.message);
     }
@@ -239,11 +243,12 @@ async fn ens_names_as_orvyn_ids() {
     assert!(social::claim(&format!("user:{cat}"), "").await.unwrap_err().message.contains("Account page first"));
     assert!(social::claim(&format!("user:{cat}"), "alice.eth").await.is_err(), "not without its owner's signature");
 
-    // one at a time: a new name replaces the old one
+    // a .eth beside the Agent ID: they go by the Agent ID until it's unlinked, then by the .eth
     link(&bob, "vitalik.eth", &key).await.unwrap();
+    assert_eq!(linked(&bob).await.as_deref(), Some("alice"));
+    agentid::unlink_person(&bob, Some("alice.ai")).await.unwrap();
     assert_eq!(linked(&bob).await.as_deref(), Some("vitalik.eth"));
-    assert!(social::member(&format!("user:{bob}")).await.is_err(), "until they join again");
-    assert_eq!(social::claim(&format!("user:{bob}"), "").await.unwrap().handle, "vitalik.eth");
+    assert_eq!(social::member(&format!("user:{bob}")).await.unwrap().handle, "vitalik.eth", "their Social handle follows");
 
     // ---------- over time ----------
     let age = async || {
