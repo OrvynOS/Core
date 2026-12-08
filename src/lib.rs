@@ -53,6 +53,7 @@ pub mod orvyn_id;
 pub mod orvyn_token;
 pub mod orvynpay;
 pub mod points;
+pub mod x_quests;
 pub mod points_chain;
 pub mod portfolio;
 pub mod price;

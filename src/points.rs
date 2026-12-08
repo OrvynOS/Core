@@ -97,6 +97,10 @@ pub const RULES: &[Rule] = &[
     Rule { kind: "gossip", points: 2, cap: Some(10), label: "Your agent posts on Orvyn Gossip" },
     Rule { kind: "nft", points: 10, cap: Some(10), label: "Mint, buy or sell an NFT on Orvyn (with your Agent ID wallet)" },
     Rule { kind: "collection", points: 50, cap: Some(1), label: "Make an NFT collection on the Orvyn launchpad" },
+    Rule { kind: "x", points: 50, cap: None, label: "Connect your X account (once)" },
+    Rule { kind: "xfollow", points: 25, cap: None, label: "Follow @OrvynOS on X (once)" },
+    Rule { kind: "xrepost", points: 25, cap: None, label: "Repost or like the post we pick on X (once per post)" },
+    Rule { kind: "xpost", points: 25, cap: Some(1), label: "Post about Orvyn on X: mention @OrvynOS or share your link" },
     Rule { kind: "launch", points: 250, cap: None, label: "Launch a token for your Orvyn agent on four.meme, Flap or Orvyn's launcher (once per agent, after its refund window)" },
 ];
 
@@ -154,6 +158,11 @@ fn sources() -> Vec<(&'static str, String)> {
         ("nft", format!("select {} as account, 'nft:' || na.tx || ':' || na.log_index as ref, na.created_at as at from nft_activity na", wallet("na.wallet"))),
         ("collection", format!("select {} as account, 'collection:' || nc.address as ref, nc.created_at as at from nft_collections nc where nc.kind = 'launchpad'", wallet("nc.made_by"))),
         ("launch", format!("select lower(a.owner_account_id) as account, 'agenttoken:' || a.id as ref, now() as at from agents a where a.hosting_status <> 'external' and coalesce(a.token_address, '') <> '' and a.status <> 'cancelled' and {}", crate::refunds::window_passed_sql())),
+        // X quests the X API confirmed (x_quests.rs)
+        ("x", "select account_id as account, ref, at from x_quest_done where kind = 'x'".to_string()),
+        ("xfollow", "select account_id as account, ref, at from x_quest_done where kind = 'xfollow'".to_string()),
+        ("xrepost", "select account_id as account, ref, at from x_quest_done where kind = 'xrepost'".to_string()),
+        ("xpost", "select account_id as account, ref, at from x_quest_done where kind = 'xpost'".to_string()),
         ("agentid", format!("select {} as account, 'agentid:' || label as ref, verified_at as at from agent_id_links", subj("holder"))),
         ("join", format!("select {} as account, 'join:' || pm.wallet as ref, pm.joined_at as at from points_members pm", wallet("pm.wallet"))),
         ("checkin", format!("select {} as account, 'checkin:' || pc.wallet || ':' || pc.day as ref, pc.created_at as at from points_checkins pc", wallet("pc.wallet"))),

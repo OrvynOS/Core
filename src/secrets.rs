@@ -18,6 +18,7 @@ const TAG_LEN: usize = 16;
 pub enum SecretKind {
     AiKey,
     ShieldedKey,
+    XToken,
 }
 
 impl SecretKind {
@@ -25,6 +26,7 @@ impl SecretKind {
         match self {
             SecretKind::AiKey => "ai-key",
             SecretKind::ShieldedKey => "shielded-key",
+            SecretKind::XToken => "x-token",
         }
     }
 }

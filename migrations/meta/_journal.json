@@ -316,6 +316,13 @@
       "when": 1797000000000,
       "tag": "0044_bnb_only",
       "breakpoints": true
+    },
+    {
+      "idx": 45,
+      "version": "7",
+      "when": 1797100000000,
+      "tag": "0045_x_quests",
+      "breakpoints": true
     }
   ]
 }
