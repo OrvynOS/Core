@@ -1,5 +1,5 @@
-//! Money on Ethereum and Base: what can be held and sent, and the one thing an agent's wallet may
-//! sign there (a withdrawal its owner signed, exactly).
+//! Money is on BNB Chain only: what can be held and sent there, and that an agent's wallet signs
+//! nothing on Ethereum or Base any more, not even a withdrawal its owner signed.
 
 mod support;
 
@@ -8,7 +8,7 @@ use alloy::signers::local::PrivateKeySigner;
 use alloy::signers::SignerSync;
 use alloy::sol;
 use alloy::sol_types::SolCall;
-use orvyn_core::evm::{BASE, BSC, ETHEREUM, EVM_CHAINS};
+use orvyn_core::evm::{BSC, EVM_CHAINS, MONEY_CHAINS};
 use orvyn_core::money::{coins, recipient, send_call};
 use orvyn_core::wallet_policy::grants::OwnerGrant;
 use orvyn_core::wallet_policy::rules::check_evm_transaction;
@@ -16,47 +16,45 @@ use orvyn_core::wallet_policy::{Checked, EvmAgent, TxRequest};
 
 sol! {
     function transfer(address to, uint256 amount) returns (bool);
-    function approve(address spender, uint256 amount) returns (bool);
-    function transferFrom(address from, address to, uint256 amount) returns (bool);
 }
 
 const TO: &str = "0x4444444444444444444444444444444444444444";
+/// USDC's contract on Base and on Ethereum, from when Orvyn held money there.
+const BASE_USDC: &str = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913";
+const ETHEREUM_USDC: &str = "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48";
 
 #[test]
-fn only_the_listed_coins_and_nothing_else_runs_there() {
-    let symbols = |c| coins(c).iter().map(|x| x.symbol).collect::<Vec<_>>();
-    assert_eq!(symbols(&BSC), ["BNB", "USDC", "USDT"]);
-    assert_eq!(symbols(&ETHEREUM), ["ETH", "USDC", "USDT"]);
-    assert_eq!(symbols(&BASE), ["ETH", "USDC"]);
-    // trading and everything else stays on BNB Chain
+fn bnb_chain_only() {
+    assert_eq!(MONEY_CHAINS.iter().map(|c| c.key).collect::<Vec<_>>(), ["bsc"]);
     assert_eq!(EVM_CHAINS.iter().map(|c| c.key).collect::<Vec<_>>(), ["bsc"]);
-    assert!(orvyn_core::evm::evm_chain("ethereum").is_err() && orvyn_core::evm::evm_chain("base").is_err());
+    assert_eq!(coins(&BSC).iter().map(|x| x.symbol).collect::<Vec<_>>(), ["BNB", "USDC", "USDT"]);
+    for gone in ["ethereum", "base"] {
+        assert!(orvyn_core::evm::money_chain(gone).is_err(), "{gone}");
+        assert!(orvyn_core::evm::evm_chain(gone).is_err(), "{gone}");
+    }
 }
 
 #[test]
-fn sends_use_each_chains_own_coin_and_decimals() {
+fn sends_are_on_bnb_chain() {
     let me = "0x1111111111111111111111111111111111111111";
-    let usdc = send_call("base", "USDC", "12.5", me, TO).unwrap();
-    assert_eq!((usdc.chain_id, usdc.calls[0].to.as_str(), usdc.calls[0].value.as_str()), (8453, BASE.usdc, "0"));
-    let call = transferCall::abi_decode(&hex::decode(&usdc.calls[0].data[2..]).unwrap()).unwrap();
-    assert_eq!((format!("{:#x}", call.to), call.amount), (TO.to_string(), U256::from(12_500_000u64)));
-    // the same amount on BNB Chain has 18 decimals
+    // USDC has 18 decimals on BNB Chain
     let bsc = send_call("bsc", "USDC", "12.5", me, TO).unwrap();
-    assert_eq!(transferCall::abi_decode(&hex::decode(&bsc.calls[0].data[2..]).unwrap()).unwrap().amount, U256::from(12_500_000_000_000_000_000u128));
-    let eth = send_call("ethereum", "ETH", "0.25", me, TO).unwrap();
-    assert_eq!((eth.chain_id, eth.calls[0].to.as_str(), eth.calls[0].data.as_str(), eth.calls[0].value.as_str()), (1, TO, "0x", "250000000000000000"));
+    assert_eq!((bsc.chain_id, bsc.calls[0].to.as_str()), (56, BSC.usdc));
+    let call = transferCall::abi_decode(&hex::decode(&bsc.calls[0].data[2..]).unwrap()).unwrap();
+    assert_eq!((format!("{:#x}", call.to), call.amount), (TO.to_string(), U256::from(12_500_000_000_000_000_000u128)));
+    let bnb = send_call("bsc", "BNB", "0.25", me, TO).unwrap();
+    assert_eq!((bnb.calls[0].to.as_str(), bnb.calls[0].data.as_str(), bnb.calls[0].value.as_str()), (TO, "0x", "250000000000000000"));
 
     let refused = |chain: &str, coin: &str, amount: &str, to: &str| send_call(chain, coin, amount, me, to).unwrap_err().message;
-    assert!(refused("base", "USDT", "1", TO).contains("doesn't hold USDT on Base"));
-    assert!(refused("solana", "USDC", "1", TO).contains("Unknown network"));
-    assert!(refused("base", "USDC", "1.1234567", TO).contains("at most 6 decimal places"));
-    for bad in ["0", "-1", "1e3", "", "abc"] {
-        send_call("base", "USDC", bad, me, TO).unwrap_err();
+    for gone in ["base", "ethereum"] {
+        assert!(refused(gone, "USDC", "1", TO).contains("Unknown network"), "{gone}");
     }
-    assert!(refused("base", "USDC", "1", me).contains("your own address"));
-    // a token's contract, on this chain or another
-    assert!(refused("base", "USDC", "1", BASE.usdc).contains("would be lost"));
-    assert!(refused("base", "USDC", "1", ETHEREUM.usdt).contains("would be lost"));
+    assert!(refused("bsc", "DAI", "1", TO).contains("doesn't hold DAI"));
+    for bad in ["0", "-1", "1e3", "", "abc"] {
+        send_call("bsc", "USDC", bad, me, TO).unwrap_err();
+    }
+    assert!(refused("bsc", "USDC", "1", me).contains("your own address"));
+    assert!(refused("bsc", "USDC", "1", BSC.usdc).contains("would be lost"));
 }
 
 #[test]
@@ -109,70 +107,19 @@ fn pay(to: &str, amount: u64) -> Vec<u8> {
     transferCall { to: to.parse().unwrap(), amount: U256::from(amount) }.abi_encode()
 }
 
+/// An agent's wallet signs nothing on Ethereum or Base, with or without its owner's signature.
 #[tokio::test]
-async fn an_agent_only_sends_exactly_what_its_owner_signed() {
+async fn agents_sign_nothing_off_bnb_chain() {
     support::test_env(&[("BSC_RPC_URL", &support::zero_rpc())]);
     let o = Owner::new();
-    let usdc = format!("base:{}", BASE.usdc);
-    let grant = o.sign("Base", &usdc, "5");
-    let good = tx(8453, BASE.usdc, pay(TO, 5_000_000), 0);
-    let ok = o.check(&good, Some(&grant)).await.unwrap();
-    assert!(ok.grant_nonce.is_some() && ok.spends.is_empty(), "the grant is used up when it's signed");
+    let base = o.sign("Base", &format!("base:{BASE_USDC}"), "5");
     let eth = o.sign("Ethereum", "ethereum:native", "0.001");
-    assert!(o.check(&tx(1, TO, vec![], 1_000_000_000_000_000), Some(&eth)).await.is_ok());
-
-    // without a grant, nothing
-    for t in [&good, &tx(1, TO, vec![], 1), &tx(8453, TO, vec![], 1)] {
-        assert!(o.check(t, None).await.unwrap_err().contains("may only send a withdrawal its owner signed"));
-    }
-    let other = "0x5555555555555555555555555555555555555555";
-    let mut extra = pay(TO, 5_000_000);
-    extra.extend([0u8; 32]);
-    for (why, t) in [
-        ("more than signed", tx(8453, BASE.usdc, pay(TO, 5_000_001), 0)),
-        ("less than signed", tx(8453, BASE.usdc, pay(TO, 4_999_999), 0)),
-        ("someone else", tx(8453, BASE.usdc, pay(other, 5_000_000), 0)),
-        ("another coin", tx(8453, BASE.wrapped, pay(TO, 5_000_000), 0)),
-        ("ETH instead", tx(8453, TO, vec![], 5_000_000)),
-        ("ETH attached", tx(8453, BASE.usdc, pay(TO, 5_000_000), 1)),
-        ("bytes after the call", tx(8453, BASE.usdc, extra, 0)),
-        ("an approval", tx(8453, BASE.usdc, approveCall { spender: TO.parse().unwrap(), amount: U256::from(5_000_000u64) }.abi_encode(), 0)),
-        ("transferFrom", tx(8453, BASE.usdc, transferFromCall { from: o.agent.address.parse().unwrap(), to: TO.parse().unwrap(), amount: U256::from(5_000_000u64) }.abi_encode(), 0)),
-        ("an unknown call", tx(8453, other, vec![1, 2, 3, 4], 0)),
-        ("the same address on Ethereum", tx(1, BASE.usdc, pay(TO, 5_000_000), 0)),
-        ("USDC on Ethereum", tx(1, ETHEREUM.usdc, pay(TO, 5_000_000), 0)),
-        ("a chain Orvyn isn't on", tx(137, BASE.usdc, pay(TO, 5_000_000), 0)),
+    for (why, t, grant) in [
+        ("USDC on Base, signed", tx(8453, BASE_USDC, pay(TO, 5_000_000), 0), Some(&base)),
+        ("ETH on Ethereum, signed", tx(1, TO, vec![], 1_000_000_000_000_000), Some(&eth)),
+        ("USDC on Ethereum", tx(1, ETHEREUM_USDC, pay(TO, 5_000_000), 0), None),
+        ("ETH on Base", tx(8453, TO, vec![], 1), None),
     ] {
-        assert!(o.check(&t, Some(&grant)).await.is_err(), "allowed: {why}");
-    }
-    assert!(o.check(&TxRequest { has_authorization_list: true, ..good.clone() }, Some(&grant)).await.unwrap_err().contains("7702"));
-    assert!(o.check(&TxRequest { to: None, ..good.clone() }, Some(&grant)).await.is_err(), "no contract creation");
-    let mut stranger = Owner::new();
-    stranger.agent = o.agent.clone();
-    assert!(stranger.check(&good, Some(&stranger.sign("Base", &usdc, "5"))).await.unwrap_err().contains("wasn't signed by the agent's owner"));
-}
-
-/// The same signature never works on another chain, whichever way round it's tried.
-#[tokio::test]
-async fn a_signature_is_for_one_chain() {
-    let o = Owner::new();
-    let wei = 1_000_000_000_000_000u64;
-    let all = [("BNB Chain", "bsc:native", 56), ("Ethereum", "ethereum:native", 1), ("Base", "base:native", 8453)];
-    for (network, asset, signed_for) in all {
-        let grant = o.sign(network, asset, "0.001");
-        for (_, _, chain) in all {
-            assert_eq!(o.check(&tx(chain, TO, vec![], wei), Some(&grant)).await.is_ok(), chain == signed_for, "signed for {signed_for}, sent on {chain}");
-        }
-        // the network it names has to be the asset's
-        for (named, _, _) in all.iter().filter(|(n, _, _)| *n != network) {
-            let mixed = o.sign(named, asset, "0.001");
-            assert!(o.check(&tx(signed_for, TO, vec![], wei), Some(&mixed)).await.is_err(), "{asset} signed as {named}");
-        }
-    }
-    // only listed coins can be named on the new chains, whatever their contract says
-    let fake = "0x9999999999999999999999999999999999999999";
-    let grant = o.sign("Base", &format!("base:{fake}"), "1");
-    for units in [1_000_000u64, 1_000_000_000_000_000_000] {
-        assert!(o.check(&tx(8453, fake, pay(TO, units), 0), Some(&grant)).await.is_err());
+        assert!(o.check(&t, grant).await.is_err(), "allowed: {why}");
     }
 }

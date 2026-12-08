@@ -37,6 +37,7 @@ sol! {
         function pay(string agentId, address token, uint256 amount) payable returns (uint32 months, uint256 used);
         event TierChanged(bytes32 indexed agentKey, string agentId, uint8 fromTier, uint8 toTier, uint64 paidUntil);
         event SubscriptionPaid(bytes32 indexed agentKey, string agentId, uint256 paymentIndex, address indexed payer, address indexed token, uint256 amount, uint32 months, uint64 periodStart, uint64 paidUntil);
+        event RevenueWithdrawn(address indexed token, uint256 amount, address indexed receiver);
     }
 }
 

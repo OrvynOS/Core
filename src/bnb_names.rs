@@ -1,4 +1,4 @@
-//! .bnb names (SPACE ID's BNB Name Service) on BNB Chain, as a person's Orvyn ID, like an ENS name.
+//! .bnb names (SPACE ID's BNB Name Service) on BNB Chain, as a person's Orvyn ID next to their Agent ID.
 //! A name's NFT is in SPACE ID's .bnb registrar: token id `uint256(keccak256(label))`, `ownerOf` the
 //! holder (it reverts for a name that was never registered) and `nameExpires` when it lapses.
 //! Checked on chain (2026-12-06): spaceid.bnb and binance.bnb resolve there; an unknown name reverts.

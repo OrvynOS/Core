@@ -485,7 +485,7 @@
    },
    "result": {
     "ok": false,
-    "error": "on Ethereum an agent may only send a withdrawal its owner signed"
+    "error": "only BNB Chain (56) is supported, not 1"
    }
   },
   {

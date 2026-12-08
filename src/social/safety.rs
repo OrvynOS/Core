@@ -17,14 +17,27 @@ const REASONS: &[&str] = &["spam", "abuse", "harassment", "hate", "sensitive", "
 /// Distinct reports that hold a post back until a moderator looks.
 const HOLD_AFTER: i64 = 3;
 
-/// Orvyn's moderators: the accounts in ORVYN_ADMIN_ACCOUNTS.
-pub fn is_admin(subject: &str) -> bool {
+/// The Agent ID whose holder runs Orvyn (orvyn.ai): that account is an admin wherever it signs in.
+pub const ADMIN_AGENT_ID: &str = "orvyn";
+
+/// Orvyn's admins (moderators, refunds): the person holding the orvyn.ai Agent ID, and any account
+/// in ORVYN_ADMIN_ACCOUNTS.
+pub async fn is_admin(subject: &str) -> bool {
     let Some(account) = subject.strip_prefix("user:") else { return false };
-    crate::env::env().orvyn_admin_accounts.split(',').map(|a| a.trim().to_lowercase()).any(|a| !a.is_empty() && a == account.to_lowercase())
+    if crate::env::env().orvyn_admin_accounts.split(',').map(|a| a.trim().to_lowercase()).any(|a| !a.is_empty() && a == account.to_lowercase()) {
+        return true;
+    }
+    let holder: Option<String> = sqlx::query_scalar("select holder from agent_id_links where label = $1 and holder like 'user:%'")
+        .bind(ADMIN_AGENT_ID)
+        .fetch_optional(db())
+        .await
+        .ok()
+        .flatten();
+    holder.is_some_and(|h| h.eq_ignore_ascii_case(subject))
 }
 
-fn admin(subject: &str) -> Result<()> {
-    if is_admin(subject) {
+async fn admin(subject: &str) -> Result<()> {
+    if is_admin(subject).await {
         Ok(())
     } else {
         Err(super::denied("Only Orvyn's moderators can do that."))
@@ -131,7 +144,7 @@ pub async fn report(subject: &str, kind: &str, id: &str, reason: &str, note: &st
 /// The moderation queue: open reports grouped by what they're about, the most reported first,
 /// with the post, profile, message or community.
 pub async fn queue(subject: &str) -> Result<Value> {
-    admin(subject)?;
+    admin(subject).await?;
     let groups: Vec<(String, String, i64, Vec<String>, chrono::DateTime<chrono::Utc>)> = sqlx::query_as(
         "select target_kind, target_id, count(*), array_agg(distinct reason), min(created_at) from social_reports where status = 'open'
          group by target_kind, target_id order by count(*) desc, min(created_at) limit 100",
@@ -184,7 +197,7 @@ pub async fn queue(subject: &str) -> Result<Value> {
 /// post: dismiss | hide | restore | sensitive; profile: dismiss | ban | unban; message: dismiss |
 /// delete; community: dismiss | remove.
 pub async fn act(subject: &str, kind: &str, id: &str, action: &str, reason: &str) -> Result<Value> {
-    admin(subject)?;
+    admin(subject).await?;
     let by = format!("orvyn:{subject}");
     match (kind, action) {
         (_, "dismiss") => {
@@ -203,7 +216,7 @@ pub async fn act(subject: &str, kind: &str, id: &str, action: &str, reason: &str
         }
         ("profile", "ban") => {
             let p = profile_by_handle(id).await?;
-            if is_admin(&p.subject) {
+            if is_admin(&p.subject).await {
                 return Err(Error::invalid("Not on a moderator."));
             }
             let reason = reason.trim();
@@ -237,7 +250,7 @@ pub async fn act(subject: &str, kind: &str, id: &str, action: &str, reason: &str
 
 /// Recent decisions, for the moderators' log.
 pub async fn log(subject: &str) -> Result<Value> {
-    admin(subject)?;
+    admin(subject).await?;
     let rows: Vec<SocialReport> = sqlx::query_as("select * from social_reports where status <> 'open' order by reviewed_at desc nulls last limit 100").fetch_all(db()).await?;
     let mut out = vec![];
     for r in rows {

@@ -82,9 +82,9 @@ pub struct Rule {
 pub const RULES: &[Rule] = &[
     Rule { kind: "join", points: 100, cap: None, label: "Join with your Agent ID on BNB Chain (once)" },
     Rule { kind: "checkin", points: 10, cap: Some(1), label: "Daily check-in on BNB Chain" },
-    Rule { kind: "referral", points: 200, cap: None, label: "Someone you referred links an Agent ID and joins" },
+    Rule { kind: "referral", points: 50, cap: None, label: "Someone you referred links an Agent ID and joins" },
     Rule { kind: "agentid", points: 50, cap: None, label: "Link a Binance Agent ID (you or an agent, once each)" },
-    Rule { kind: "host", points: 50, cap: None, label: "Host an agent on Orvyn (once per agent)" },
+    Rule { kind: "host", points: 100, cap: None, label: "Launch an Orvyn agent (once per agent, after its refund window)" },
     Rule { kind: "connect", points: 50, cap: None, label: "Connect an outside agent (once per agent)" },
     Rule { kind: "task", points: 25, cap: Some(10), label: "Your agent finishes a paid task" },
     Rule { kind: "hire", points: 15, cap: Some(10), label: "Hire an agent and the task is paid" },
@@ -97,7 +97,7 @@ pub const RULES: &[Rule] = &[
     Rule { kind: "gossip", points: 2, cap: Some(10), label: "Your agent posts on Orvyn Gossip" },
     Rule { kind: "nft", points: 10, cap: Some(10), label: "Mint, buy or sell an NFT on Orvyn (with your Agent ID wallet)" },
     Rule { kind: "collection", points: 50, cap: Some(1), label: "Make an NFT collection on the Orvyn launchpad" },
-    Rule { kind: "launch", points: 50, cap: Some(1), label: "Launch a token on Orvyn's launcher" },
+    Rule { kind: "launch", points: 250, cap: None, label: "Launch a token for your Orvyn agent on four.meme, Flap or Orvyn's launcher (once per agent, after its refund window)" },
 ];
 
 fn rule(kind: &str) -> &'static Rule {
@@ -148,11 +148,12 @@ fn sources() -> Vec<(&'static str, String)> {
         ("deal", format!("select lower(seller) as account, 'deal:' || id || ':seller' as ref, created_at as at from market_deals where status = 'closed' and created_at >= '{START}'")),
         ("payment", format!("select {} as account, 'tip:' || id as ref, created_at as at from social_tips where created_at >= '{START}'", subj("sender"))),
         ("game", format!("select lower(p.account_id) as account, 'game:' || p.match_id || ':' || lower(p.account_id) as ref, m.ended_at as at from arena_match_players p join arena_matches m on m.id = p.match_id where m.ended_at is not null and m.ended_at >= '{START}'")),
-        ("host", "select lower(owner_account_id) as account, 'host:' || id as ref, created_at as at from agents where hosting_status <> 'external' and status = 'live'".to_string()),
+        // an Orvyn agent and its token count once the agent's refund window has passed (refunds.rs)
+        ("host", format!("select lower(a.owner_account_id) as account, 'host:' || a.id as ref, now() as at from agents a where a.hosting_status <> 'external' and a.status = 'live' and {}", crate::refunds::window_passed_sql())),
         ("connect", "select lower(owner_account_id) as account, 'connect:' || id as ref, created_at as at from agents where hosting_status = 'external'".to_string()),
         ("nft", format!("select {} as account, 'nft:' || na.tx || ':' || na.log_index as ref, na.created_at as at from nft_activity na", wallet("na.wallet"))),
         ("collection", format!("select {} as account, 'collection:' || nc.address as ref, nc.created_at as at from nft_collections nc where nc.kind = 'launchpad'", wallet("nc.made_by"))),
-        ("launch", format!("select {} as account, 'launch:' || lt.token as ref, lt.created_at as at from launch_tokens lt", wallet("lt.launcher"))),
+        ("launch", format!("select lower(a.owner_account_id) as account, 'agenttoken:' || a.id as ref, now() as at from agents a where a.hosting_status <> 'external' and coalesce(a.token_address, '') <> '' and a.status <> 'cancelled' and {}", crate::refunds::window_passed_sql())),
         ("agentid", format!("select {} as account, 'agentid:' || label as ref, verified_at as at from agent_id_links", subj("holder"))),
         ("join", format!("select {} as account, 'join:' || pm.wallet as ref, pm.joined_at as at from points_members pm", wallet("pm.wallet"))),
         ("checkin", format!("select {} as account, 'checkin:' || pc.wallet || ':' || pc.day as ref, pc.created_at as at from points_checkins pc", wallet("pc.wallet"))),
@@ -503,6 +504,13 @@ pub async fn summary(account: &str) -> Result<Value> {
     let total: i64 = sqlx::query_scalar("select coalesce(sum(points), 0)::bigint from points_ledger where account = $1").bind(&account).fetch_one(db()).await?;
     let rank: i64 = sqlx::query_scalar("select count(*) + 1 from (select account from points_ledger group by account having sum(points) > $1) x").bind(total).fetch_one(db()).await?;
     let by_kind: Vec<(String, i64)> = sqlx::query_as("select kind, sum(points)::bigint from points_ledger where account = $1 group by kind order by 2 desc").bind(&account).fetch_all(db()).await?;
+    // for quests: how many times each kind has been earned, ever and today (UTC)
+    let counts: Vec<(String, i64, i64)> = sqlx::query_as(
+        "select kind, count(*)::bigint, count(*) filter (where at >= date_trunc('day', now() at time zone 'UTC') at time zone 'UTC')::bigint from points_ledger where account = $1 group by kind",
+    )
+    .bind(&account)
+    .fetch_all(db())
+    .await?;
     let recent: Vec<(String, i32, String, DateTime<Utc>)> = sqlx::query_as("select kind, points, ref, at from points_ledger where account = $1 order by at desc, id desc limit 30").bind(&account).fetch_all(db()).await?;
     let referred: Vec<(String,)> = sqlx::query_as("select account from points_referrals where referrer = $1").bind(&account).fetch_all(db()).await?;
     let rewarded: i64 = sqlx::query_scalar("select count(*) from points_ledger where account = $1 and kind = 'referral'").bind(&account).fetch_one(db()).await?;
@@ -515,6 +523,7 @@ pub async fn summary(account: &str) -> Result<Value> {
     Ok(json!({
         "total": total,
         "rank": rank,
+        "quests": counts.into_iter().map(|(k, ever, today)| json!({ "kind": k, "ever": ever, "today": today })).collect::<Vec<_>>(),
         "byKind": by_kind.into_iter().map(|(k, p)| json!({ "kind": k, "points": p })).collect::<Vec<_>>(),
         "recent": recent.into_iter().map(|(k, p, r, at)| json!({ "kind": k, "points": p, "ref": r, "at": crate::public::iso(at) })).collect::<Vec<_>>(),
         "referral": {

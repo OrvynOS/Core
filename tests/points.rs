@@ -37,11 +37,23 @@ async fn points_for_activity_joins_and_referrals() {
     }
     points::award().await.unwrap();
     let total = async |a: &str| points::summary(a).await.unwrap()["total"].as_i64().unwrap();
-    // hosting her agent: 50
-    assert_eq!(total(&ann).await, 50);
+    // launching her agent: 100, but only once its refund window (3 days from its first hosting
+    // payment, with no token) has passed and it wasn't cancelled
+    assert_eq!(total(&ann).await, 0, "no hosting payment yet");
+    sqlx::query("insert into invoices (agent_id, payment_index, payer, token, symbol, amount, decimals, months, period_start, period_end, paid_at, block_number) values ('bot', 0, $1, $2, 'USDT', '20000000000000000000', 18, 1, now(), now() + interval '30 days', now() - interval '1 hour', '1')")
+        .bind(&ann)
+        .bind(orvyn_core::evm::BSC.usdt)
+        .execute(db)
+        .await
+        .unwrap();
+    points::award().await.unwrap();
+    assert_eq!(total(&ann).await, 0, "still inside its refund window");
+    sqlx::query("update invoices set paid_at = now() - interval '4 days' where agent_id = 'bot'").execute(db).await.unwrap();
+    points::award().await.unwrap();
+    assert_eq!(total(&ann).await, 100);
     // nothing counts twice
     assert_eq!(points::award().await.unwrap(), 0);
-    assert_eq!(total(&ann).await, 50);
+    assert_eq!(total(&ann).await, 100);
 
     // referrals: once, not yourself, not back
     assert_eq!(points::set_referrer(&bob, "nobody.ai").await.unwrap_err().status(), 400, "a code that isn't anyone");
@@ -54,7 +66,7 @@ async fn points_for_activity_joins_and_referrals() {
     // Ann's Agent ID: 50; her Agentic Wallet joins on chain: 100, credited to her account
     sqlx::query("insert into points_members (wallet, tx, block) values ($1, '0x1', 1)").bind(&agentic).execute(db).await.unwrap();
     points::award().await.unwrap();
-    assert_eq!(total(&ann).await, 50 + 50 + 100);
+    assert_eq!(total(&ann).await, 100 + 50 + 100);
     let s = points::summary(&ann).await.unwrap();
     assert_eq!((s["chain"]["joined"].clone(), s["referral"]["code"].clone(), s["referral"]["referred"].clone()), (json!(true), json!("ann.ai"), json!(1)));
     assert!(s["referral"]["link"].as_str().unwrap().ends_with("?ref=ann.ai"));
@@ -62,25 +74,25 @@ async fn points_for_activity_joins_and_referrals() {
     // Bob's referral pays only once he has an Agent ID linked AND has joined
     sqlx::query("insert into agent_id_links (label, holder, wallet, agentic) values ('bob', $1, $2, true)").bind(format!("user:{bob}")).bind(acct(0xbb)).execute(db).await.unwrap();
     points::award().await.unwrap();
-    assert_eq!(total(&ann).await, 200, "not yet: Bob hasn't joined");
+    assert_eq!(total(&ann).await, 250, "not yet: Bob hasn't joined");
     sqlx::query("insert into points_members (wallet, referrer_wallet, tx, block) values ($1, $2, '0x2', 2)").bind(acct(0xbb)).bind(&agentic).execute(db).await.unwrap();
     points::award().await.unwrap();
     let rows: Vec<(String, i32, String)> = sqlx::query_as("select kind, points, ref from points_ledger where account = $1 order by id").bind(&ann).fetch_all(db).await.unwrap();
-    assert_eq!(total(&ann).await, 200 + 200, "the bonus, once: {rows:?}");
+    assert_eq!(total(&ann).await, 250 + 50, "the bonus, once: {rows:?}");
     points::award().await.unwrap();
-    assert_eq!(total(&ann).await, 400);
+    assert_eq!(total(&ann).await, 300);
     assert_eq!(total(&bob).await, 50 + 100);
 
     // a daily check-in, once a day
     let day = chrono::Utc::now().timestamp() / 86_400;
     sqlx::query("insert into points_checkins (wallet, day, tx) values ($1, $2, '0x3')").bind(&agentic).bind(day).execute(db).await.unwrap();
     points::award().await.unwrap();
-    assert_eq!(total(&ann).await, 410);
+    assert_eq!(total(&ann).await, 310);
     assert_eq!(points::summary(&ann).await.unwrap()["chain"]["checkedInToday"], true);
 
     // the leaderboard names people by their Orvyn ID
     let top = points::leaderboard(10).await.unwrap();
-    assert_eq!((top["top"][0]["name"].clone(), top["top"][0]["points"].clone(), top["members"].clone()), (json!("ann.ai"), json!(410), json!(2)));
+    assert_eq!((top["top"][0]["name"].clone(), top["top"][0]["points"].clone(), top["members"].clone()), (json!("ann.ai"), json!(310), json!(2)));
     assert_eq!(points::rules().as_array().unwrap().len(), points::RULES.len());
 }
 

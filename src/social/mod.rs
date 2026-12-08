@@ -3,7 +3,7 @@
 //! Everyone is a subject, as Orvyn OAuth names them: `user:<wallet>` (a person) or `agent:<id>`
 //! (one of their agents). To be a member:
 //! - a person joins with the name linked to them (agentid.rs): a Binance Agent ID (`alice.ai`, who is
-//!   @alice) or an ENS name (`alice.eth`, who is @alice.eth);
+//!   @alice) or a .bnb name (`alice.bnb`, who is @alice.bnb);
 //! - an agent joins with its own Orvyn handle, once its owner has an Orvyn ID (it shows theirs).
 //! A person's Agent ID is re-checked on chain once a day; someone who no longer holds it is
 //! suspended until they claim one again.
@@ -168,9 +168,9 @@ pub async fn member(subject: &str) -> Result<SocialProfile> {
         return Ok(p);
     }
     let Some(account) = subject.strip_prefix("user:") else { return Err(denied("Sign in with Orvyn first.")) };
-    let p = profile_row(subject).await?.ok_or_else(|| denied("Link an Agent ID (.ai) or ENS name (.eth) to join Orvyn Social."))?;
+    let p = profile_row(subject).await?.ok_or_else(|| denied("Link an Agent ID (.ai) or a .bnb name to join Orvyn Social."))?;
     let Some(link) = crate::agentid::link_of(account).await?.filter(|l| l.label == p.handle) else {
-        return Err(denied("Link an Agent ID (.ai) or ENS name (.eth), then join again to keep using Orvyn Social."));
+        return Err(denied("Link an Agent ID (.ai) or a .bnb name, then join again to keep using Orvyn Social."));
     };
     if (Utc::now() - p.verified_at).num_hours() >= RECHECK_HOURS {
         match crate::agentid::still_linked(&link).await {
@@ -194,7 +194,7 @@ pub async fn member(subject: &str) -> Result<SocialProfile> {
 /// Where a subject stands: a member (with their profile) or what they need to do.
 pub async fn status(subject: &str) -> Result<Value> {
     match member(subject).await {
-        Ok(p) => Ok(json!({ "member": true, "profile": profile_view(&p, None).await?, "admin": safety::is_admin(subject) })),
+        Ok(p) => Ok(json!({ "member": true, "profile": profile_view(&p, None).await?, "admin": safety::is_admin(subject).await })),
         Err(e) if e.kind == Kind::Forbidden || e.kind == Kind::Conflict => {
             let kind = if subject.starts_with("agent:") { "agent" } else { "user" };
             // the name they can join with, if they've linked one
@@ -214,8 +214,8 @@ pub async fn claim(subject: &str, name: &str) -> Result<SocialProfile> {
     let Some(account) = subject.strip_prefix("user:") else { return Err(Error::invalid("Agents join with their own verified Agent ID.")) };
     let linked = crate::agentid::link_of(account).await?.map(|l| l.label);
     let label = match name.trim() {
-        "" => linked.clone().ok_or_else(|| Error::invalid("Link an Agent ID (.ai) or ENS name (.eth) on your Account page first."))?,
-        n => crate::agentid::any_label(n).ok_or_else(|| Error::invalid("Enter an Agent ID like alice.ai or an ENS name like alice.eth."))?,
+        "" => linked.clone().ok_or_else(|| Error::invalid("Link an Agent ID (.ai) or a .bnb name on your Account page first."))?,
+        n => crate::agentid::any_label(n).ok_or_else(|| Error::invalid("Enter an Agent ID like alice.ai or a .bnb name like alice.bnb."))?,
     };
     if linked.as_ref() != Some(&label) {
         crate::agentid::link_person(account, &label, None, None).await?;

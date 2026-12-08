@@ -11,7 +11,7 @@ use alloy::sol;
 
 use crate::db::{db, log_agent, Agent, AgentLogKind};
 use crate::error::{Error, Result};
-use crate::{agent_id_proof as proof, ens, evm};
+use crate::{agent_id_proof as proof, evm};
 
 sol! {
     #[sol(rpc)]
@@ -84,24 +84,20 @@ pub async fn handle_free_of_agent_id(handle: &str, wallets: &[String]) -> bool {
 
 // ---------- Links ----------
 //
-// A person's Orvyn ID is an Agent ID (alice.ai) or an ENS name (alice.eth), whichever they've linked.
+// A person's Orvyn ID is an Agent ID (alice.ai) or a .bnb name (alice.bnb), whichever they've linked;
+// both are on BNB Chain, where Orvyn is. (ENS .eth names, on Ethereum, aren't used any more.)
 // An agent's is always an Agent ID. An Agent ID is kept without its ".ai" ("alice", their @alice) and
-// an ENS name in full ("alice.eth", their @alice.eth), so the two can't be mixed up.
-//
-// ENS names are on Ethereum, and Orvyn's sign-ins are checked on BNB Chain. A contract wallet's
-// address can belong to different people on the two, so an ENS name always needs its owner's
-// signature, checked on Ethereum, even when the addresses are the same. For the same reason, it's
-// only still theirs while the wallet that signed owns it.
+// a .bnb name in full ("alice.bnb", their @alice.bnb), so the two can't be mixed up.
 //
 // A name is linked to one person at a time (agent_id_links: the name is its key), and a person has at
-// most one Agent ID and one .eth or .bnb name (`domain`). No name is reserved: whoever holds it can
+// most one Agent ID and one .bnb name (`domain`). No name is reserved: whoever holds it can
 // use it.
 // It can be linked elsewhere once it's unlinked, or once it has moved to a wallet that isn't the
 // linked person's or agent's. Who holds it is read from the chain on linking and every hour after.
 //
 // A person links one by name. If it's in the wallet they signed in to Orvyn with, that's enough.
 // Otherwise the wallet that holds it signs: for an Agent ID, EIP-712 typed data naming their Orvyn
-// account (`agent_id_proof`), which Binance's Agentic Wallet can sign; for an ENS name, a text
+// account (`agent_id_proof`), which Binance's Agentic Wallet can sign; for a .bnb name, a text
 // message. Either is free, nothing moves, and it gives no access to the wallet. An agent's is in its
 // own wallet or its owner's, or the wallet that holds it signs the same way, naming the agent.
 // Orvyn never signs in to anyone's Agentic Wallet.
@@ -128,21 +124,23 @@ const COLS: &str = "label, holder, wallet, agentic, for_agent";
 /// and their .eth or .bnb name. (`l` is agent_id_links; `order by domain` puts the Agent ID first.)
 const SHOWN: &str = "(l.domain or l.for_agent is null or not exists (select 1 from agents a where a.id = l.for_agent and lower(a.owner_account_id) = substr(l.holder, 6)))";
 
-/// An ENS (.eth) or .bnb name: a person's Orvyn ID, but not an Agent ID.
+/// A .bnb name: a person's Orvyn ID, but not an Agent ID. (Orvyn is on BNB Chain only: ENS .eth
+/// names, read from Ethereum, aren't used any more.)
 pub fn is_domain(label: &str) -> bool {
-    ens::is_name(label) || crate::bnb_names::is_name(label)
+    crate::bnb_names::is_name(label)
 }
 
-/// "alice" → "alice.ai"; "alice.eth" and "alice.bnb" stay as they are.
+/// "alice" → "alice.ai"; "alice.bnb" stays as it is.
 pub fn full_name(label: &str) -> String {
     if is_domain(label) { label.to_string() } else { format!("{label}.ai") }
 }
 
-/// What someone typed, as it's kept: "Alice.ai" → "alice", "Alice.eth" → "alice.eth".
+/// What someone typed, as it's kept: "Alice.ai" → "alice", "Alice.bnb" → "alice.bnb". A .eth name
+/// isn't one (None).
 pub fn any_label(input: &str) -> Option<String> {
     let t = input.trim().to_lowercase();
-    if ens::is_name(&t) {
-        ens::name(input)
+    if t.ends_with(".eth") {
+        None
     } else if crate::bnb_names::is_name(&t) {
         crate::bnb_names::name(input)
     } else {
@@ -152,9 +150,7 @@ pub fn any_label(input: &str) -> Option<String> {
 
 /// The wallet that holds a name now, on the name's own chain. None if nobody does.
 async fn owner_of(label: &str) -> Result<Option<Address>> {
-    if ens::is_name(label) {
-        ens::owner(label).await
-    } else if crate::bnb_names::is_name(label) {
+    if crate::bnb_names::is_name(label) {
         crate::bnb_names::owner(label).await
     } else {
         agent_id_owner(label).await
@@ -333,7 +329,7 @@ fn link_message(label: &str, account: &str, wallet: &str, nonce: &str, issued_at
         String::new(),
         "Only sign this at app.orvyn.cash, and only if the account below is yours. It's free, nothing moves, and it gives no access to this wallet.".into(),
         String::new(),
-        format!("{}: {name}", if ens::is_name(label) { "ENS name" } else if crate::bnb_names::is_name(label) { ".bnb name" } else { "Agent ID" }),
+        format!("{}: {name}", if crate::bnb_names::is_name(label) { ".bnb name" } else { "Agent ID" }),
         format!("Held by: {wallet}"),
         format!("Orvyn account: {account}"),
         format!("Nonce: {nonce}"),
@@ -346,20 +342,20 @@ fn link_message(label: &str, account: &str, wallet: &str, nonce: &str, issued_at
 async fn held(name: &str) -> Result<(String, String)> {
     let label = any_label(name).ok_or_else(|| {
         Error::invalid(if name.trim().to_lowercase().ends_with(".eth") {
-            "Enter an ENS name like alice.eth: at least 3 letters, numbers or hyphens before .eth. Subnames and other characters can't be linked."
+            "Orvyn is on BNB Chain only, so ENS (.eth) names can't be linked. Use your Agent ID (alice.ai) or a .bnb name."
         } else {
-            "Enter an Agent ID like alice.ai."
+            "Enter an Agent ID like alice.ai, or a .bnb name like alice.bnb."
         })
     })?;
     match owner_of(&label).await? {
         Some(owner) => Ok((label, format!("{owner:#x}"))),
-        None if is_domain(&label) => Err(Error::invalid(format!("{label} doesn't have an owner right now: it isn't registered, it has expired, or it's being upgraded to ENSv2."))),
+        None if is_domain(&label) => Err(Error::invalid(format!("{label} doesn't have an owner right now: it isn't registered, or it has expired."))),
         None => Err(Error::invalid(format!("{label}.ai isn't a registered Agent ID."))),
     }
 }
 
 /// Start linking: which wallet holds the name, and what it has to sign (null for an Agent ID in the
-/// wallet they signed in with; never null for an ENS name).
+/// wallet they signed in with).
 pub async fn link_start(account: &str, name: &str) -> Result<serde_json::Value> {
     let account = account.to_lowercase();
     let (label, wallet) = held(name).await?;
@@ -421,8 +417,7 @@ pub async fn link_person(account: &str, name: &str, proof: Option<(&str, &str)>,
             return Err(Error::invalid("The signature expired. Start again."));
         }
         let sig = hex::decode(signature.trim_start_matches("0x")).unwrap_or_default();
-        let chain = if ens::is_name(&label) { evm::ETHEREUM.key } else { evm::BSC.key };
-        if !evm::sig::verify_hash_on(chain, evm::parse_address(&wallet)?, evm::sig::message_hash(message), &sig).await? {
+        if !evm::sig::verify_hash_on(evm::BSC.key, evm::parse_address(&wallet)?, evm::sig::message_hash(message), &sig).await? {
             return Err(Error::forbidden(format!("That wasn't signed by the wallet that holds {}.", full_name(&label))));
         }
         nonce = Some(format!("agent-id:{n}"));

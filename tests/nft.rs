@@ -182,7 +182,16 @@ async fn collections_market_and_calls() {
     orvyn_core::points::award().await.unwrap();
     let kinds: Vec<(String, i64)> = sqlx::query_as("select kind, count(*) from points_ledger where account = $1 and kind in ('nft', 'collection') group by kind order by kind").bind(person).fetch_all(db).await.unwrap();
     assert_eq!(kinds, [("collection".to_string(), 1), ("nft".to_string(), 3)], "a mint, a sale and a buy");
-    let launches: i64 = sqlx::query_scalar("select count(*) from points_ledger where kind = 'launch'").fetch_one(db).await.unwrap();
-    assert_eq!(launches, 1, "launching earns the launcher points");
+    let launches = async || -> i64 { sqlx::query_scalar("select count(*) from points_ledger where kind = 'launch'").fetch_one(db).await.unwrap() };
+    assert_eq!(launches().await, 0, "not before the agent's refund window has passed");
+    // its first hosting payment, 4 days ago: an Orvyn-launcher token's window (3 days) is over
+    sqlx::query("insert into invoices (agent_id, payment_index, payer, token, symbol, amount, decimals, months, period_start, period_end, paid_at, block_number) select 'kai-bot', 0, owner_account_id, $1, 'USDT', '20000000000000000000', 18, 1, now(), now() + interval '30 days', now() - interval '4 days', '1' from agents where id = 'kai-bot'")
+        .bind(orvyn_core::evm::BSC.usdt)
+        .execute(db)
+        .await
+        .unwrap();
+    orvyn_core::points::award().await.unwrap();
+    let points: Vec<i32> = sqlx::query_scalar("select points from points_ledger where kind = 'launch'").fetch_all(db).await.unwrap();
+    assert_eq!(points, [250], "launching the agent's token earns its owner 250");
     let _: Value = json!(null);
 }

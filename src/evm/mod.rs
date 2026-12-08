@@ -102,7 +102,7 @@ pub const BASE: EvmChain = EvmChain {
 pub const EVM_CHAINS: &[&EvmChain] = &[&BSC];
 
 /// Where money can be held, received and sent. Nothing else happens on the others.
-pub const MONEY_CHAINS: &[&EvmChain] = &[&BSC, &ETHEREUM, &BASE];
+pub const MONEY_CHAINS: &[&EvmChain] = &[&BSC];
 
 pub fn money_chain(key: &str) -> Result<&'static EvmChain> {
     MONEY_CHAINS.iter().copied().find(|c| c.key == key).ok_or_else(|| Error::invalid(format!("Unknown network: {key}")))

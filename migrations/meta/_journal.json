@@ -302,6 +302,20 @@
       "when": 1796800000000,
       "tag": "0042_nft_market_v2",
       "breakpoints": true
+    },
+    {
+      "idx": 43,
+      "version": "7",
+      "when": 1796900000000,
+      "tag": "0043_agent_cancel_refunds",
+      "breakpoints": true
+    },
+    {
+      "idx": 44,
+      "version": "7",
+      "when": 1797000000000,
+      "tag": "0044_bnb_only",
+      "breakpoints": true
     }
   ]
 }

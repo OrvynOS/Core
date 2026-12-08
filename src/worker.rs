@@ -76,6 +76,10 @@ async fn run_core(task: &str, agent: Agent) -> Result<()> {
 pub async fn run_job(agent_id: &str, task: &str) -> Result<()> {
     let agent: Option<Agent> = sqlx::query_as("select * from agents where id = $1").bind(agent_id).fetch_optional(db()).await?;
     let Some(agent) = agent else { return finish_job(agent_id, task, minutes(60.0), None).await };
+    // a cancelled agent does nothing again
+    if agent.status == "cancelled" {
+        return finish_job(agent_id, task, minutes(24.0 * 60.0), None).await;
+    }
     let mut every = minutes(60.0);
     let symbol = agent.symbol.clone();
     let r: Result<()> = async {
@@ -240,6 +244,8 @@ pub fn start_worker(options: WorkerOptions) -> Worker {
         handles.push(every(Duration::from_secs(30), "vyn routines", stopping.clone(), || Box::pin(async { crate::vyn::run_due_routines().await.map(drop) })));
         // Orvyn Points: read joins and check-ins on BNB Chain, then award what's new.
         handles.push(every(Duration::from_secs(120), "points", stopping.clone(), || Box::pin(crate::points::sweep())));
+        // refunds the registry's owner has sent, marked paid
+        handles.push(every(Duration::from_secs(300), "refunds", stopping.clone(), || Box::pin(async { crate::refunds::watch_payouts().await.map(drop) })));
         handles.push(every(Duration::from_secs(60), "nft", stopping.clone(), || Box::pin(async { crate::nft::sync().await.map(|_| ()) })));
         handles.push(every(Duration::from_secs(60), "launcher", stopping.clone(), || Box::pin(async { crate::token_launcher::sync().await.map(|_| ()) })));
     }

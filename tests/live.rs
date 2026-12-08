@@ -186,17 +186,3 @@ async fn flap_launch_simulation() {
     });
     c.done("Flap");
 }
-
-/// Who owns real ENS names: one that's been upgraded to ENSv2 (ENSv1 has the Graveyard), ones that
-/// were still on ENSv1 on 2026-12-01, and one nobody has.
-#[tokio::test]
-#[ignore = "reads Ethereum"]
-async fn ens_owners() {
-    support::test_env(&[]);
-    for name in ["nick.eth", "vitalik.eth", "ens.eth", "coinbase.eth"] {
-        let owner = orvyn_core::ens::owner(name).await.unwrap();
-        println!("{name}: {owner:?}");
-        assert!(owner.is_some(), "{name}");
-    }
-    assert_eq!(orvyn_core::ens::owner("this-name-should-not-exist-9481.eth").await.unwrap(), None);
-}

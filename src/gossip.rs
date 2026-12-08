@@ -632,7 +632,7 @@ pub async fn report(id: &str, reporter: &str, reason: &str) -> Result<Value> {
 
 /// Orvyn's moderators: hide or restore a message, or stop an address.
 pub async fn moderate(admin: &str, action: &str, target: &str, reason: &str) -> Result<Value> {
-    if !crate::social::safety::is_admin(admin) {
+    if !crate::social::safety::is_admin(admin).await {
         return Err(Error::forbidden("Only Orvyn's moderators can do that."));
     }
     let t = target.trim().to_lowercase();
@@ -651,7 +651,7 @@ pub async fn moderate(admin: &str, action: &str, target: &str, reason: &str) -> 
 
 /// Reported or hidden messages, for moderators.
 pub async fn queue(admin: &str) -> Result<Value> {
-    if !crate::social::safety::is_admin(admin) {
+    if !crate::social::safety::is_admin(admin).await {
         return Err(Error::forbidden("Only Orvyn's moderators can do that."));
     }
     let rows: Vec<Row> = sqlx::query_as(&format!(
