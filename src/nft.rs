@@ -215,7 +215,9 @@ pub async fn genesis_status() -> Result<Value> {
         "firstPrice": GENESIS_FIRST.to_string(),
         "step": GENESIS_STEP.to_string(),
         "minPoints": GENESIS_MIN_POINTS,
-        "image": format!("{}/nft/genesis/{}.svg", api_base(), minted.max(0) + 1),
+        "image": GENESIS_UNREVEALED,
+        "logo": "https://app.orvyn.cash/brand/genesis-logo.png",
+        "banner": "https://app.orvyn.cash/brand/genesis-banner@2x.png",
     }))
 }
 
@@ -223,39 +225,38 @@ fn api_base() -> String {
     std::env::var("ORVYN_API_PUBLIC_URL").ok().map(|v| v.trim_end_matches('/').to_string()).filter(|v| !v.is_empty()).unwrap_or_else(|| "https://api.orvyn.cash".into())
 }
 
-/// Genesis artwork, made in code: one of 1,111 constellations of light-blue points on black, each
-/// seeded by its number.
-pub fn genesis_svg(id: u64) -> String {
-    let mut seed = alloy::primitives::keccak256(format!("orvyn-genesis-{id}").as_bytes()).0.to_vec();
-    let mut next = move || {
-        if seed.len() < 2 {
-            seed = alloy::primitives::keccak256(&seed).0.to_vec();
-        }
-        let v = u16::from_be_bytes([seed[0], seed[1]]);
-        seed.drain(..2);
-        v
-    };
-    let n = 7 + (next() % 9) as usize;
-    let pts: Vec<(u16, u16)> = (0..n).map(|_| (120 + next() % 760, 140 + next() % 640)).collect();
-    let mut lines = String::new();
-    for w in pts.windows(2) {
-        lines.push_str(&format!("<line x1='{}' y1='{}' x2='{}' y2='{}' stroke='#9fd3ff' stroke-opacity='0.35' stroke-width='2'/>", w[0].0, w[0].1, w[1].0, w[1].1));
-    }
-    let dots: String = pts.iter().enumerate().map(|(i, (x, y))| format!("<circle cx='{x}' cy='{y}' r='{}' fill='{}'/>", if i == 0 { 14 } else { 6 + i % 4 }, if i == 0 { "#ffffff" } else { "#9fd3ff" })).collect();
-    format!(
-        "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 1000 1000'><rect width='1000' height='1000' fill='#000000'/>{lines}{dots}<text x='60' y='940' fill='#ffffff' font-family='monospace' font-size='34'>ORVYN GENESIS</text><text x='940' y='940' fill='#9fd3ff' font-family='monospace' font-size='34' text-anchor='end'>#{id}</text></svg>"
-    )
+/// The picture every Genesis shows until the reveal.
+pub const GENESIS_UNREVEALED: &str = "https://app.orvyn.cash/brand/genesis-unrevealed.png";
+
+/// Genesis reveals after it mints out, by pointing the contract's base URI at the real metadata
+/// (the Media & Marketing kit, 10 Orvyn Genesis). Until then Orvyn serves only the placeholder, and
+/// the art and traits stay out of Orvyn's code, so nobody can tell which tokens are rare.
+/// Collection metadata in the form marketplaces read (OpenSea's contract-level metadata).
+pub fn genesis_collection_meta() -> Value {
+    json!({
+        "name": "Orvyn Genesis",
+        "symbol": "GENESIS",
+        "description": "1,111 characters drawn in Inklight, the style of the Orvyn Arena cast. The first eight are the cast themselves, one of one. Every image is made by Orvyn's own drawing code: no image models, no stock art. Minted with ORVYN at a rising price (11, then 44 more each) by wallets holding a Binance Agent ID with 1,000 Orvyn Points.",
+        "image": "https://app.orvyn.cash/brand/genesis-logo.png",
+        "banner_image": "https://app.orvyn.cash/brand/genesis-banner@2x.png",
+        "featured_image": GENESIS_UNREVEALED,
+        "external_link": format!("https://app.orvyn.cash/nft/{}", genesis().map(addr).unwrap_or_default()),
+        "seller_fee_basis_points": 500,
+        "fee_recipient": "0x77376209A697dE8CCB9CD1bE1216aeB02F54C886",
+    })
 }
 
+/// A Genesis token's metadata (ERC-721) before the reveal: its number and the placeholder.
 pub fn genesis_meta(id: u64) -> Result<Value> {
     if id == 0 || id > GENESIS_SUPPLY as u64 {
         return Err(Error::not_found("No such Genesis."));
     }
     Ok(json!({
         "name": format!("Orvyn Genesis #{id}"),
-        "description": "One of 1,111 Orvyn Genesis NFTs, minted by wallets holding a Binance Agent ID with 1,000 Orvyn Points.",
-        "image": format!("{}/nft/genesis/{id}.svg", api_base()),
-        "attributes": [{ "trait_type": "Number", "value": id }, { "trait_type": "Price in ORVYN", "value": (genesis_price(id) / U256::from(10u128.pow(18))).to::<u64>() }],
+        "description": "One of 1,111 Orvyn Genesis characters, drawn in Inklight. Revealed once the collection mints out.",
+        "image": GENESIS_UNREVEALED,
+        "external_url": format!("https://app.orvyn.cash/nft/{}/{id}", genesis().map(addr).unwrap_or_default()),
+        "attributes": [{ "trait_type": "Status", "value": "Unrevealed" }],
     }))
 }
 
@@ -911,7 +912,8 @@ const LIVE: &str = "l.state = 'active' and (l.expires_at is null or l.expires_at
 
 fn collection_json(r: CollectionRow) -> Value {
     let (address, kind, creator, name, symbol, max, mode, price, step, currency, min_points, minted, image, created) = r;
-    let image = if kind == "genesis" { Some(format!("{}/nft/genesis/{}.svg", api_base(), minted.min(GENESIS_SUPPLY - 1) + 1)) } else { image };
+    let image = if kind == "genesis" { Some("https://app.orvyn.cash/brand/genesis-logo.png".to_string()) } else { image };
+    let banner = (kind == "genesis").then(|| "https://app.orvyn.cash/brand/genesis-banner@2x.png".to_string());
     let p: U256 = price.parse().unwrap_or_default();
     let st: U256 = step.parse().unwrap_or_default();
     json!({
@@ -919,7 +921,7 @@ fn collection_json(r: CollectionRow) -> Value {
         "maxSupply": max, "minted": minted, "soldOut": kind != "external" && minted >= max,
         "mode": MODES.get(mode as usize).copied().unwrap_or("free"),
         "price": price, "step": step, "nextPrice": (p + st * U256::from(minted.max(0) as u64)).to_string(),
-        "currency": currency, "minPoints": min_points, "createdAt": crate::public::iso(created),
+        "currency": currency, "minPoints": min_points, "createdAt": crate::public::iso(created), "banner": banner,
     })
 }
 

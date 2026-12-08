@@ -31,13 +31,22 @@ fn genesis_prices_and_art() {
     assert_eq!(nft::genesis_cost(0, 2), U256::from(66u128 * 10u128.pow(18)));
     assert_eq!(nft::genesis_cost(2, 1), nft::genesis_price(3));
     assert_eq!(nft::genesis_cost(0, 1111), U256::from(27_142_841u128 * 10u128.pow(18)), "all of them");
-    let svg = nft::genesis_svg(7);
-    assert!(svg.starts_with("<svg") && svg.contains("#7") && svg == nft::genesis_svg(7) && svg != nft::genesis_svg(8), "made in code, one per number");
-    assert!(!svg.contains("gradient"));
-    assert_eq!(nft::genesis_meta(7).unwrap()["name"], "Orvyn Genesis #7");
+    // the kit's metadata: names, the cast's own descriptions, traits
+    // until the reveal (after mint-out), every token is the placeholder, with no traits
+    let hidden = nft::genesis_meta(1).unwrap();
+    assert_eq!((hidden["name"].as_str(), hidden["image"].as_str()), (Some("Orvyn Genesis #1"), Some(nft::GENESIS_UNREVEALED)));
+    assert!(!hidden.to_string().contains("Akane"), "nothing about the art before the reveal");
     assert!(nft::genesis_meta(0).is_err() && nft::genesis_meta(1112).is_err());
     assert_eq!(nft::bnb_to_wei("0.05").unwrap(), U256::from(5u128 * 10u128.pow(16)));
     assert!(nft::bnb_to_wei("abc").is_err() && nft::bnb_to_wei("1.0000000000000000001").is_err());
+}
+
+#[test]
+fn genesis_collection() {
+    let meta = nft::genesis_collection_meta();
+    assert_eq!((meta["name"].as_str(), meta["seller_fee_basis_points"].as_i64()), (Some("Orvyn Genesis"), Some(500)));
+    assert!(meta["image"].as_str().unwrap().ends_with("/brand/genesis-logo.png"));
+    assert!(meta["banner_image"].as_str().unwrap().contains("/brand/genesis-banner"));
 }
 
 #[tokio::test]
@@ -146,9 +155,34 @@ async fn collections_market_and_calls() {
     assert_eq!(found[0]["kind"], "external");
     assert_eq!(found[0]["stats"]["listed"], 1);
 
+    // ---------- an Orvyn launch naming an agent as creator is that agent's token ----------
+    let agent_wallet = "0x00000000000000000000000000000000000000d7";
+    sqlx::query("insert into agents (id, handle, name, symbol, owner_account_id, ai_provider, ai_model, ai_key_encrypted, ai_key_hint, evm_address, evm_wallet, status, launchpad) values ('kai-bot', 'kaibot', 'Kai Bot', 'KAI', $1, 'x', 'x', 'x', 'x', $2, '{}', 'live', 'orvyn')")
+        .bind(person)
+        .bind(agent_wallet)
+        .execute(db)
+        .await
+        .unwrap();
+    let token: Address = "0x00000000000000000000000000000000000a0001".parse().unwrap();
+    let launched = orvyn_core::token_launcher::ILauncher::Launched {
+        token,
+        creator: agent_wallet.parse().unwrap(),
+        launcher: w,
+        pool: "0x00000000000000000000000000000000000b0001".parse().unwrap(),
+        positionId: U256::from(7),
+        sqrtPriceX96: alloy::primitives::U160::from(1u64 << 40),
+        orvynPerTokenE18: U256::from(10u64.pow(15)),
+    };
+    assert!(orvyn_core::token_launcher::ingest(&log(orvyn_core::token_launcher::launcher().unwrap(), launched.encode_log_data(), 20)).await.unwrap());
+    let a: (Option<String>, String, bool) = sqlx::query_as("select token_address, launchpad, graduated from agents where id = 'kai-bot'").fetch_one(db).await.unwrap();
+    assert_eq!(a, (Some(format!("{token:#x}")), "orvyn".to_string(), true), "the agent's token, trading on PancakeSwap");
+    assert!(!orvyn_core::launchpad::launches_itself("orvyn") && orvyn_core::launchpad::launches_itself("flap"));
+
     // ---------- points: making a collection, minting and selling ----------
     orvyn_core::points::award().await.unwrap();
     let kinds: Vec<(String, i64)> = sqlx::query_as("select kind, count(*) from points_ledger where account = $1 and kind in ('nft', 'collection') group by kind order by kind").bind(person).fetch_all(db).await.unwrap();
     assert_eq!(kinds, [("collection".to_string(), 1), ("nft".to_string(), 3)], "a mint, a sale and a buy");
+    let launches: i64 = sqlx::query_scalar("select count(*) from points_ledger where kind = 'launch'").fetch_one(db).await.unwrap();
+    assert_eq!(launches, 1, "launching earns the launcher points");
     let _: Value = json!(null);
 }

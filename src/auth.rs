@@ -309,7 +309,7 @@ pub struct HolderStatus {
 pub async fn holder_status(token_address: Option<&str>, launchpad: &str, min_holding_tokens: f64, account_id: &str) -> Result<HolderStatus> {
     let Some(token) = token_address else {
         // Agents without a token have no holder gate: anyone signed in may chat (rate limits apply).
-        if launchpad == "none" {
+        if !crate::launchpad::launches_itself(launchpad) {
             return Ok(HolderStatus { allowed: true, balance: 0.0, reason: None });
         }
         return Ok(HolderStatus { allowed: false, balance: 0.0, reason: Some("token not launched yet".into()) });

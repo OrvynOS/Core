@@ -236,6 +236,13 @@ pub async fn curve_info(token: &str) -> Result<CurveInfo> {
 /// The agent's cumulative tax income (wei of BNB), or None while it can't be measured. four.meme
 /// doesn't document how a tax token pays its recipient; until confirmed on a real tax token, income
 /// isn't split or charged.
+/// four.meme and Flap tokens are launched by the agent's own wallet, once funded. "orvyn" tokens are
+/// launched by the owner's Agentic Wallet on Orvyn's launcher (it needs an Agent ID), naming the agent
+/// as creator; "none" has no token.
+pub fn launches_itself(launchpad: &str) -> bool {
+    launchpad == "fourmeme" || launchpad == "flap"
+}
+
 pub async fn tax_income_total(_agent: &Agent) -> Result<Option<U256>> {
     Ok(None)
 }

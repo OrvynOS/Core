@@ -110,6 +110,22 @@ pub async fn launch_call(account: &str, name: &str, symbol: &str, meta: &str, cr
     Ok(agentic_call(l, data, U256::ZERO, Some(&wallet), &format!("Launch {symbol} on Orvyn (free; it starts at a $3,000 market cap against ORVYN)")))
 }
 
+/// Launch an agent's token on Orvyn's launcher, from its owner's Agentic Wallet (the launcher needs
+/// an Agent ID; the agent's wallet has none). The agent is the creator: 80% of trading fees are its.
+pub async fn agent_launch_call(account: &str, agent: &crate::db::Agent) -> Result<Value> {
+    if !agent.owner_account_id.eq_ignore_ascii_case(account) {
+        return Err(Error::forbidden("Only the agent's owner can launch its token."));
+    }
+    if agent.token_address.is_some() {
+        return Err(Error::conflict("This agent already has a token."));
+    }
+    sqlx::query("update agents set launchpad = 'orvyn', tax = null where id = $1 and token_address is null").bind(&agent.id).execute(db()).await?;
+    let page = agent.handle.as_ref().map(|h| format!("https://{h}.{}", crate::env::env().orvyn_mail_domain)).unwrap_or_default();
+    let mut v = launch_call(account, &crate::launchpad::token_name(&agent.name), &agent.symbol, &page, &agent.evm_address).await?;
+    v["what"] = json!(format!("Launch ${} on Orvyn for {} (free; it starts at a $3,000 market cap against ORVYN, and 80% of its trading fees go to the agent)", agent.symbol, agent.name));
+    Ok(v)
+}
+
 /// Collect a launched token's pool fees (anyone can; 80% to its creator, 20% to Orvyn).
 pub async fn collect_call(account: &str, token: &str) -> Result<Value> {
     let l = launcher().ok_or_else(|| Error::unavailable("Orvyn's token launcher isn't on chain."))?;
@@ -118,7 +134,8 @@ pub async fn collect_call(account: &str, token: &str) -> Result<Value> {
     Ok(agentic_call(l, ILauncher::collectCall { token: t }.abi_encode(), U256::ZERO, wallet.as_deref(), "Collect the pool's trading fees (80% to the creator)"))
 }
 
-async fn ingest(log: &Log) -> Result<bool> {
+/// Store one launch (from `sync`, `record_tx` or a test).
+pub async fn ingest(log: &Log) -> Result<bool> {
     if log.topic0().copied() != Some(ILauncher::Launched::SIGNATURE_HASH) {
         return Ok(false);
     }
@@ -143,6 +160,21 @@ async fn ingest(log: &Log) -> Result<bool> {
     .bind(log.transaction_hash.map(|h| format!("{h:#x}")).unwrap_or_default())
     .execute(db())
     .await?;
+    if n.rows_affected() > 0 {
+        // a launch naming an agent as creator is that agent's token
+        let agent: Option<(String, String)> = sqlx::query_as(
+            "update agents set token_address = $2, launch_tx = $3, launchpad = 'orvyn', graduated = true, status_detail = null
+             where lower(evm_address) = $1 and token_address is null returning id, symbol",
+        )
+        .bind(addr(e.creator))
+        .bind(addr(e.token))
+        .bind(log.transaction_hash.map(|h| format!("{h:#x}")).unwrap_or_default())
+        .fetch_optional(db())
+        .await?;
+        if let Some((id, symbol)) = agent {
+            let _ = crate::db::log_agent(&id, crate::db::AgentLogKind::Launch, &format!("${symbol} launched on Orvyn's launcher, paired with ORVYN on PancakeSwap. 80% of its trading fees are the agent's.")).await;
+        }
+    }
     Ok(n.rows_affected() > 0)
 }
 

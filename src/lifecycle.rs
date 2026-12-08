@@ -106,6 +106,7 @@ pub async fn create_agent(input: CreateAgentInput) -> Result<Agent> {
     let wallets = crate::wallets::create_agent_wallets(&id).await?;
     let launchpad = match input.launchpad.as_deref() {
         Some("flap") => "flap",
+        Some("orvyn") => "orvyn",
         Some("none") => "none",
         _ => "fourmeme",
     };
@@ -134,7 +135,7 @@ pub async fn create_agent(input: CreateAgentInput) -> Result<Agent> {
     .bind(serde_json::to_value(tax)?)
     .bind(launchpad)
     // No token to launch: the agent is live right away.
-    .bind(if launchpad == "none" { "live" } else { "awaiting_funds" })
+    .bind(if launchpad::launches_itself(launchpad) { "awaiting_funds" } else { "live" })
     .bind(&ai.provider)
     .bind(&ai.model)
     .bind(encrypt_secret(&api_key, &id, SecretKind::AiKey)?)
@@ -213,7 +214,7 @@ async fn launch_now(agent: &Agent) -> Result<Agent> {
 /// Launch the agent's token once funded: for agents created with a token, and live agents whose
 /// owner chose to launch one later. Agents without a token are left alone.
 pub async fn try_launch(agent: Agent) -> Result<Agent> {
-    if agent.launchpad == "none" || agent.token_address.is_some() {
+    if !launchpad::launches_itself(&agent.launchpad) || agent.token_address.is_some() {
         return Ok(agent);
     }
     let later = agent.status == "live";
@@ -273,7 +274,7 @@ pub async fn launch_token_later(agent: &Agent, launchpad_choice: &str, tax: Opti
 
 /// Mirror the token's graduation to PancakeSwap.
 pub async fn sync_launch(agent: Agent) -> Result<Agent> {
-    let Some(token) = agent.token_address.clone().filter(|_| !agent.graduated) else { return Ok(agent) };
+    let Some(token) = agent.token_address.clone().filter(|_| !agent.graduated && launchpad::launches_itself(&agent.launchpad)) else { return Ok(agent) };
     let graduated = if agent.launchpad == "flap" { launchpad::flap_curve_info(&token).await.ok().map(|c| c.graduated) } else { launchpad::curve_info(&token).await.ok().map(|c| c.graduated) };
     if graduated != Some(true) {
         return Ok(agent);

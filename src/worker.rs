@@ -31,9 +31,9 @@ fn schedule(task: &str, a: &Agent) -> Option<(f64, bool)> {
     let live = a.status == "live";
     Some(match task {
         // Agents created with a token, and live agents whose owner asked for one later.
-        "launch" => (30.0, a.launchpad != "none" && a.token_address.is_none() && (a.status == "awaiting_funds" || (live && a.launch_tx.is_none()))),
+        "launch" => (30.0, crate::launchpad::launches_itself(&a.launchpad) && a.token_address.is_none() && (a.status == "awaiting_funds" || (live && a.launch_tx.is_none()))),
         // Watch the launchpad curve until the token graduates to PancakeSwap.
-        "sync-launch" => (minutes(5.0), live && a.token_address.is_some() && !a.graduated),
+        "sync-launch" => (minutes(5.0), live && a.token_address.is_some() && !a.graduated && crate::launchpad::launches_itself(&a.launchpad)),
         // Agent IDs are people's (rechecked with the person in recheck_people): no agent job.
         "agent-id" => (minutes(60.0), false),
         // OrvynID NFT: issued to live agents, and kept in line (handle, wallet, ERC-8004, Agent ID).
