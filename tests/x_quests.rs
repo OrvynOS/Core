@@ -36,9 +36,10 @@ async fn confirmed_x_quests_earn_points_once() {
     let ann = format!("0x{:040x}", 0xa1);
     sqlx::query("insert into users (account_id, sign_in_method) values ($1, 'wallet')").bind(&ann).execute(db).await.unwrap();
 
-    // the post from the migration is the first to repost
+    // the posts from the migrations are the ones to repost
     let seeded: Vec<(String,)> = sqlx::query_as("select tweet_id from x_quest_posts where active").fetch_all(db).await.unwrap();
-    assert_eq!(seeded, vec![("2130329354647593361".to_string(),)]);
+    assert_eq!(seeded.len(), 2);
+    assert!(seeded.contains(&("2130329354647593361".to_string(),)) && seeded.contains(&("2130360193573937362".to_string(),)));
 
     let done = |r: &'static str, k: &'static str, at: &'static str| {
         let ann = ann.clone();
@@ -62,6 +63,6 @@ async fn confirmed_x_quests_earn_points_once() {
     let st = x_quests::status(&ann).await.unwrap();
     assert_eq!(st["handle"], "OrvynOS");
     assert_eq!(st["linked"], serde_json::Value::Null);
-    assert_eq!(st["posts"][0]["id"], "2130329354647593361");
+    assert_eq!(st["posts"][0]["id"], "2130360193573937362");
     assert_eq!(st["postsAbout"], 3);
 }
