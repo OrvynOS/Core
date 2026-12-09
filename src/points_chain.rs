@@ -195,11 +195,21 @@ pub async fn claim_for(wallet: &str) -> Result<Value> {
     .fetch_optional(db())
     .await?;
     let (credited, redeemed): (i64, i64) = sqlx::query_as("select credited, redeemed from points_wallets where wallet = $1").bind(&wallet).fetch_optional(db()).await?.unwrap_or((0, 0));
-    let mut v = json!({ "wallet": wallet, "credited": credited, "redeemed": redeemed, "balance": credited - redeemed, "claimable": 0 });
+    // everything earned by the accounts whose points go to this wallet (the person and their agent)
+    let earned: i64 = sqlx::query_scalar(
+        "select coalesce(sum(l.points), 0)::bigint from points_ledger l join agent_id_links k on k.holder = 'user:' || l.account
+         where lower(k.wallet) = $1 and k.label not like '%.eth' and k.label not like '%.bnb'",
+    )
+    .bind(&wallet)
+    .fetch_one(db())
+    .await?;
+    // claimed: on chain already; claimable: in a posted root, not yet on chain; waiting: for the next root
+    let mut v = json!({ "wallet": wallet, "earned": earned, "claimed": credited, "credited": credited, "redeemed": redeemed, "balance": credited - redeemed, "claimable": 0, "waiting": (earned - credited).max(0) });
     let (Some(c), Some((epoch, total, proof))) = (contract(), row) else { return Ok(v) };
     v["epoch"] = json!(epoch);
     v["total"] = json!(total);
     v["claimable"] = json!((total - credited).max(0));
+    v["waiting"] = json!((earned - total.max(credited)).max(0));
     if total > credited {
         let proof: Vec<B256> = proof.iter().filter_map(|p| p.parse().ok()).collect();
         let data = IOrvynPoints::claimCall { account: wallet.parse().map_err(|_| Error::invalid("wallet"))?, total: U256::from(total as u64), proof }.abi_encode();
