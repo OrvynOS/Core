@@ -650,7 +650,8 @@ pub async fn fee_prepare(subject: &str, id: i64, symbol: &str) -> Result<Value> 
     let symbol = if symbol == "USDC" { "USDC" } else { "USDT" };
     let amount = format!("{:.2}", (f.fee_owed_usd * 100.0).ceil() / 100.0);
     let calls = crate::money::send_call("bsc", symbol, &amount, &from, &to)?;
-    Ok(json!({ "to": to, "chain": "bsc", "symbol": symbol, "amount": amount, "calls": calls }))
+    let agentic = super::agentic_calls(&calls, &from, &[&format!("Send {amount} {symbol} to the trader I copy")])?;
+    Ok(json!({ "to": to, "chain": "bsc", "symbol": symbol, "amount": amount, "calls": calls, "agentic": agentic }))
 }
 
 /// Check a fee payment on chain and take it off what the copy owes.

@@ -223,6 +223,62 @@ impl Account {
 
 // ---------- People: setting up, money in and out ----------
 
+/// Typed data for a Binance Agentic Wallet to sign, as `baw sign-message` commands for the person's own
+/// AI agent (Developer Mode on). People who sign in with an Agent ID have no wallet in the browser:
+/// their Agentic Wallet signs through their agent instead. The EIP712Domain type is spelled out,
+/// as `eth_signTypedData_v4` wants (it doesn't change what's signed).
+pub fn agentic_sign(signer: &str, typed: &Value) -> Value {
+    let mut typed = typed.clone();
+    if typed["types"]["EIP712Domain"].is_null() {
+        let d = &typed["domain"];
+        let fields: Vec<Value> = [("name", "string"), ("version", "string"), ("chainId", "uint256"), ("verifyingContract", "address")]
+            .into_iter()
+            .filter(|(k, _)| !d[*k].is_null())
+            .map(|(k, t)| json!({ "name": k, "type": t }))
+            .collect();
+        typed["types"]["EIP712Domain"] = fields.into();
+    }
+    // Binance checks params[0] is the wallet's own address, checksummed (EIP-55)
+    let signer = evm::parse_address(signer).map(|a| a.to_checksum(None)).unwrap_or_else(|_| signer.to_string());
+    let rpc = json!({ "method": "eth_signTypedData_v4", "params": [signer, typed] });
+    json!({
+        "needs": "Developer Mode on in the Binance App (Agentic Wallet > Settings > Developer Mode). It's a signature, not a transaction.",
+        "preview": format!("baw sign-message preview --binanceChainId 56 --signType EIP712 --message '{rpc}' --json"),
+        "execute": "baw sign-message execute --requestId <requestId from preview> --json",
+        "then": "Send back data.signature (and data.signatureRecovery if it's given).",
+    })
+}
+
+/// The same calls as `baw contract-call` commands, for the Agentic Wallet `from`, one per call.
+pub fn agentic_calls(calls: &Calls, from: &str, whats: &[&str]) -> Result<Vec<Value>> {
+    calls
+        .calls
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            let to = evm::parse_address(&c.to)?;
+            let data = hex::decode(c.data.trim_start_matches("0x")).map_err(|_| Error::internal("call data"))?;
+            let value = c.value.parse::<U256>().map_err(|_| Error::internal("call value"))?;
+            Ok(crate::chain_scan::agentic_call(to, data, value, Some(from), whats.get(i).copied().unwrap_or("Make this call")))
+        })
+        .collect()
+}
+
+/// `address`'s signature on `typed`, as Aster takes it (65 bytes, hex). Wallets give 65 bytes;
+/// Binance's Agentic Wallet gives 64 and the recovery id beside it. Anything else, or a signature by
+/// another wallet or of other data, is refused here rather than by Aster.
+pub fn signature_by(address: &str, typed: &Value, signature: &str, recovery: Option<&str>) -> Result<String> {
+    let t: alloy::dyn_abi::TypedData = serde_json::from_value(typed.clone()).map_err(|e| Error::internal(format!("typed data: {e}")))?;
+    let hash = t.eip712_signing_hash().map_err(|e| Error::internal(format!("typed data: {e}")))?;
+    let want = evm::parse_address(address)?;
+    let candidates = crate::agent_id_proof::candidates(signature, recovery).map_err(|_| Error::invalid("That isn't a signature."))?;
+    candidates
+        .into_iter()
+        .find(|s| s.len() == 65 && evm::sig::recover(hash, s) == Some(want))
+        .map(|s| format!("0x{}", hex::encode(s)))
+        .ok_or_else(|| Error::invalid("That signature isn't your wallet's, or it signed something else. Start again."))
+}
+
 fn person_address(subject: &str) -> Result<String> {
     subject.strip_prefix("user:").filter(|a| evm::is_address(a)).map(str::to_lowercase).ok_or_else(|| Error::forbidden("People set up trading with their own wallet; an agent's owner turns on its Perps capability."))
 }
@@ -262,6 +318,7 @@ pub async fn setup_prepare(subject: &str, declared: bool) -> Result<Value> {
     Ok(json!({
         "apiWallet": api,
         "params": params.iter().map(|(k, v)| json!([k, v])).collect::<Vec<_>>(),
+        "agenticWallet": agentic_sign(&address, &typed),
         "typedData": typed,
         "approvedUntil": until,
         "explain": "This lets Orvyn place perp trades on your Aster account, within your limits. It can't withdraw, trade spot, or move your money anywhere. You can revoke it on Aster at any time.",
@@ -270,7 +327,7 @@ pub async fn setup_prepare(subject: &str, declared: bool) -> Result<Value> {
 
 /// Step 2: the person's signature on the approval from step 1. Every field is checked against what
 /// it must be (their account, their API wallet, perps only, no withdrawals) before it goes to Aster.
-pub async fn setup_approve(subject: &str, params: &Value, signature: &str) -> Result<Value> {
+pub async fn setup_approve(subject: &str, params: &Value, signature: &str, recovery: Option<&str>) -> Result<Value> {
     crate::social::member(subject).await?;
     let address = person_address(subject)?;
     let api: Option<String> = sqlx::query_scalar("select lower(api_wallet->>'address') from trading_accounts where subject = $1").bind(subject).fetch_optional(db()).await?.flatten();
@@ -301,11 +358,9 @@ pub async fn setup_approve(subject: &str, params: &Value, signature: &str) -> Re
     if !ok {
         return Err(Error::invalid("That approval isn't the one Orvyn prepared. Start setting up again."));
     }
-    let sig = signature.trim();
-    if !(sig.starts_with("0x") && sig.len() == 132 && sig[2..].chars().all(|c| c.is_ascii_hexdigit())) {
-        return Err(Error::invalid("That isn't a signature."));
-    }
-    aster_submit_approval(list, sig).await.map_err(|e| Error::invalid(format!("Aster didn't accept the approval: {}", e.message.trim_start_matches("Aster: "))))?;
+    let typed = crate::aster::message_typed_json(crate::wallet_policy::aster::ACCOUNT_CHAIN_ID, &crate::aster::to_query(&list));
+    let sig = signature_by(&address, &typed, signature, recovery)?;
+    aster_submit_approval(list, &sig).await.map_err(|e| Error::invalid(format!("Aster didn't accept the approval: {}", e.message.trim_start_matches("Aster: "))))?;
     sqlx::query("update trading_accounts set approved_until = $2, updated_at = now() where subject = $1").bind(subject).bind(expires).execute(db()).await?;
     status(subject).await
 }
@@ -330,7 +385,9 @@ pub async fn deposit_prepare(subject: &str, amount: &str) -> Result<Value> {
             Call { to: format!("{vault:#x}"), data: format!("0x{}", hex::encode(deposit)), value: "0".into() },
         ],
     };
-    Ok(json!({ "amount": amount.trim(), "symbol": "USDT", "chain": "bsc", "calls": calls, "note": "Aster credits deposits a minute or two after they confirm." }))
+    let shown = amount.trim();
+    let agentic = agentic_calls(&calls, &address, &[&format!("Allow Aster's vault to take {shown} USDT"), &format!("Deposit {shown} USDT into my Aster account")])?;
+    Ok(json!({ "amount": shown, "symbol": "USDT", "chain": "bsc", "calls": calls, "agentic": agentic, "note": "Aster credits deposits a minute or two after they confirm." }))
 }
 
 /// A USDT withdrawal from Aster to the person's own wallet: what their wallet signs.
@@ -345,19 +402,21 @@ pub async fn withdraw_prepare(subject: &str, amount: &str) -> Result<Value> {
     let fee = aster_withdraw_fee().await?;
     let shown = format!("{want:.6}").trim_end_matches('0').trim_end_matches('.').to_string();
     let (nonce, typed) = aster_withdraw_action(&address, &shown, &fee);
-    Ok(json!({ "amount": shown, "fee": fee, "nonce": nonce, "typedData": typed, "note": "Aster sends it to your wallet on BNB Chain, less its fee." }))
+    let agentic = agentic_sign(&address, &typed);
+    Ok(json!({ "amount": shown, "fee": fee, "nonce": nonce, "typedData": typed, "agenticWallet": agentic, "note": "Aster sends it to your wallet on BNB Chain, less its fee." }))
 }
 
 /// Send the withdrawal the person signed.
-pub async fn withdraw_submit(subject: &str, amount: &str, fee: &str, nonce: &str, signature: &str) -> Result<Value> {
+pub async fn withdraw_submit(subject: &str, amount: &str, fee: &str, nonce: &str, signature: &str, recovery: Option<&str>) -> Result<Value> {
     let address = person_address(subject)?;
     let a = account(subject).await?;
     let fresh = nonce.parse::<i128>().ok().is_some_and(|v| (v / 1000 - now_ms() as i128).abs() < 15 * 60 * 1000);
     if !fresh {
         return Err(Error::invalid("That withdrawal is too old. Start again."));
     }
+    let sig = signature_by(&address, &crate::aster::aster_withdraw_typed(&address, amount, fee, nonce), signature, recovery)?;
     let s = a.signer().await?;
-    let r = aster_withdraw_submit(&address, amount, fee, nonce, signature.trim(), &s).await?;
+    let r = aster_withdraw_submit(&address, amount, fee, nonce, &sig, &s).await?;
     Ok(json!({ "ok": true, "withdrawId": r["withdrawId"], "note": "USDT arrives in your wallet once Aster processes it." }))
 }
 

@@ -188,8 +188,14 @@ fn strip_domain(mut v: Value) -> Value {
 /// and the EIP-712 action the account's wallet signs. A person signs it in their app.
 pub fn aster_withdraw_action(destination: &str, amount: &str, fee: &str) -> (String, Value) {
     let user_nonce = (chrono::Utc::now().timestamp_millis() as u128 * 1000).to_string();
+    let typed = aster_withdraw_typed(destination, amount, fee, &user_nonce);
+    (user_nonce, typed)
+}
+
+/// The EIP-712 action for a withdrawal with this nonce (to check the signature sent back).
+pub fn aster_withdraw_typed(destination: &str, amount: &str, fee: &str, user_nonce: &str) -> Value {
     let destination = checksum(destination);
-    let typed = json!({
+    json!({
         "domain": { "name": "Aster", "version": "1", "chainId": ACCOUNT_CHAIN_ID, "verifyingContract": ZERO },
         "types": { "Action": [
             { "name": "type", "type": "string" }, { "name": "destination", "type": "address" }, { "name": "destination Chain", "type": "string" },
@@ -198,8 +204,7 @@ pub fn aster_withdraw_action(destination: &str, amount: &str, fee: &str) -> (Str
         ] },
         "primaryType": "Action",
         "message": { "type": "Withdraw", "destination": destination, "destination Chain": "BSC", "token": "USDT", "amount": amount, "fee": fee, "nonce": user_nonce, "aster chain": "Mainnet" },
-    });
-    (user_nonce, typed)
+    })
 }
 
 /// Send a withdrawal the account's wallet signed; the API wallet signs the request around it.

@@ -19,7 +19,9 @@ use serde_json::{json, Value};
 
 const ALICE: &str = "user:0x00000000000000000000000000000000000000aa";
 const BOB: &str = "user:0x00000000000000000000000000000000000000bb";
-const CARA: &str = "user:0x00000000000000000000000000000000000000cc";
+// Anvil's fourth test account: its key signs the approval below.
+const CARA: &str = "user:0x90f79bf6eb2c4f870365e785982e1f101e93b906";
+const CARA_KEY: &str = "0x7c852118294e51e653712a81e05800f419141751be58f605c371e15141b007a6";
 const ATLAS: &str = "agent:atlas-1";
 const ATLAS_ADDR: &str = "0x00000000000000000000000000000000000000a1";
 // Anvil's second key: every API wallet in this test (each account is approved separately on Aster).
@@ -259,23 +261,46 @@ async fn social_trading() {
     let (params, typed) = orvyn_core::aster::aster_approval_request(CARA.trim_start_matches("user:"), API_ADDR, until, "orvyn-social");
     assert_eq!(typed["domain"]["name"], "AsterSignTransaction");
     let as_json = |ps: &Vec<(String, String)>| json!(ps.iter().map(|(k, v)| json!([k, v])).collect::<Vec<_>>());
-    let sig = format!("0x{}", "ab".repeat(65));
+    // Cara's own signature, as a browser wallet gives it (65 bytes) and as Binance's Agentic Wallet
+    // does (64 bytes, the recovery id beside it)
+    let sign = |key: &str, typed: &Value| {
+        use alloy::signers::{local::PrivateKeySigner, SignerSync};
+        let td: alloy::dyn_abi::TypedData = serde_json::from_value(typed.clone()).unwrap();
+        let s = key.parse::<PrivateKeySigner>().unwrap().sign_hash_sync(&td.eip712_signing_hash().unwrap()).unwrap();
+        s.as_bytes()
+    };
+    let raw = sign(CARA_KEY, &typed);
+    let sig = format!("0x{}", hex::encode(raw));
+    let (sig64, rec) = (format!("0x{}", hex::encode(&raw[..64])), (raw[64] - 27).to_string());
+    let cara_addr = CARA.trim_start_matches("user:");
+    // what the Agentic Wallet is asked to sign is the same message (the EIP712Domain type is only spelled out)
+    let ask = trading::agentic_sign(cara_addr, &typed);
+    let preview = ask["preview"].as_str().unwrap();
+    let rpc: Value = serde_json::from_str(preview.split('\'').nth(1).unwrap()).unwrap();
+    assert_eq!(rpc["params"][0], "0x90F79bf6EB2c4f870365E785982E1f101E93b906", "checksummed signer");
+    assert!(rpc["params"][1]["types"]["EIP712Domain"].is_array());
+    assert_eq!(sign(CARA_KEY, &rpc["params"][1]), raw, "same hash with the domain type spelled out");
+    assert_eq!(trading::signature_by(cara_addr, &typed, &sig64, Some(&rec)).unwrap(), sig, "64 bytes + recovery id become Aster's 65");
+    assert_eq!(trading::signature_by(cara_addr, &typed, &sig64, None).unwrap(), sig, "without the recovery id, both are tried");
+    let ivy = sign("0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80", &typed);
+    assert_eq!(trading::signature_by(cara_addr, &typed, &format!("0x{}", hex::encode(ivy)), None).unwrap_err().kind, Kind::Invalid, "another wallet's signature is refused");
     let mut sneaky = params.clone();
     for p in sneaky.iter_mut() {
         if p.0 == "canWithdraw" {
             p.1 = "true".into();
         }
     }
-    assert_eq!(trading::setup_approve(CARA, &as_json(&sneaky), &sig).await.unwrap_err().kind, Kind::Invalid, "an approval that could withdraw is refused");
+    assert_eq!(trading::setup_approve(CARA, &as_json(&sneaky), &sig, None).await.unwrap_err().kind, Kind::Invalid, "an approval that could withdraw is refused");
     let mut other = params.clone();
     for p in other.iter_mut() {
         if p.0 == "agentAddress" {
             p.1 = "0x0000000000000000000000000000000000000bad".into();
         }
     }
-    assert_eq!(trading::setup_approve(CARA, &as_json(&other), &sig).await.unwrap_err().kind, Kind::Invalid, "another API wallet is refused");
+    assert_eq!(trading::setup_approve(CARA, &as_json(&other), &sig, None).await.unwrap_err().kind, Kind::Invalid, "another API wallet is refused");
     assert!(APPROVALS.lock().unwrap().is_empty(), "nothing refused reached Aster");
-    let ok = trading::setup_approve(CARA, &as_json(&params), &sig).await.unwrap();
+    let ok = trading::setup_approve(CARA, &as_json(&params), &sig64, Some(&rec)).await.unwrap();
+    assert_eq!(APPROVALS.lock().unwrap()[0].get("signature").map(String::as_str), Some(sig.as_str()), "Aster gets the 65-byte signature");
     assert_eq!(ok["ready"], true);
     assert_eq!(APPROVALS.lock().unwrap()[0].get("canWithdraw").map(String::as_str), Some("false"));
 
@@ -384,6 +409,7 @@ async fn social_trading() {
 
     // The fee is paid in USDT from Bob's wallet to Alice's.
     let pay = copy::fee_prepare(BOB, bob_f, "USDT").await.unwrap();
+    assert!(pay["agentic"][0]["agenticWallet"]["preview"].as_str().unwrap().starts_with("baw contract-call preview --binanceChainId 56 --from 0x"), "the same transfer for an Agentic Wallet");
     assert_eq!((pay["to"].as_str(), pay["symbol"].as_str()), (Some(ALICE.trim_start_matches("user:")), Some("USDT")));
     assert_eq!(copy::fee_prepare(CARA, bob_f, "USDT").await.unwrap_err().kind, Kind::NotFound, "only the follower (or an agent's owner) pays");
     // Atlas held the smallest lot (0.001 BTC): half of it can't close, so all of it closed at the profit.
