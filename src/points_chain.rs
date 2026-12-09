@@ -78,8 +78,13 @@ pub async fn wallet_for(account: &str) -> Result<Option<String>> {
 
 /// Make a new epoch if it's time and something changed. Returns its number.
 pub async fn allocate() -> Result<Option<i64>> {
+    allocate_now(false).await
+}
+
+/// Make a new epoch if something changed; `force` skips the wait between epochs (a join, a restart).
+pub async fn allocate_now(force: bool) -> Result<Option<i64>> {
     let last: Option<(i64, chrono::DateTime<chrono::Utc>)> = sqlx::query_as("select epoch, created_at from points_epochs order by epoch desc limit 1").fetch_optional(db()).await?;
-    if last.as_ref().is_some_and(|(_, at)| *at > chrono::Utc::now() - chrono::Duration::hours(EPOCH_EVERY_HOURS)) {
+    if !force && last.as_ref().is_some_and(|(_, at)| *at > chrono::Utc::now() - chrono::Duration::hours(EPOCH_EVERY_HOURS)) {
         return Ok(None);
     }
     let totals: Vec<(String, i64)> = sqlx::query_as("select account, sum(points)::bigint from points_ledger group by account having sum(points) > 0").fetch_all(db()).await?;

@@ -353,6 +353,10 @@ pub async fn record_tx(hash: &str) -> Result<Value> {
     if found > 0 {
         link_chain_referrals().await?;
         award().await?;
+        // a join's points are claimable at once: a new root now, not at the next epoch
+        if joins_waiting().await? {
+            publish(true).await;
+        }
     }
     Ok(json!({ "recorded": found }))
 }
@@ -372,6 +376,28 @@ async fn link_chain_referrals() -> Result<()> {
     Ok(())
 }
 
+/// Whether a join earned points after the newest epoch (so it isn't claimable yet).
+async fn joins_waiting() -> Result<bool> {
+    Ok(sqlx::query_scalar(
+        "select exists (select 1 from points_ledger where kind = 'join' and created_at > coalesce((select max(created_at) from points_epochs), 'epoch'::timestamptz))",
+    )
+    .fetch_one(db())
+    .await?)
+}
+
+/// A new epoch (when something changed) and its root on chain.
+async fn publish(force: bool) {
+    if let Err(e) = crate::points_chain::allocate_now(force).await {
+        eprintln!("[points] allocate: {}", e.message);
+    }
+    if let Err(e) = crate::points_chain::post_root().await {
+        eprintln!("[points] root: {}", e.message);
+    }
+}
+
+/// The first pass after a start publishes at once, so nothing earned waits for the next epoch.
+static FIRST_PASS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
 /// The worker's pass: read the chain, then award.
 pub async fn sweep() -> Result<()> {
     if let Err(e) = sync_chain().await {
@@ -379,13 +405,10 @@ pub async fn sweep() -> Result<()> {
     }
     link_chain_referrals().await?;
     award().await?;
-    // on chain: a new root every few hours, and a daily push for wallets that don't claim
-    if let Err(e) = crate::points_chain::allocate().await {
-        eprintln!("[points] allocate: {}", e.message);
-    }
-    if let Err(e) = crate::points_chain::post_root().await {
-        eprintln!("[points] root: {}", e.message);
-    }
+    // on chain: a new root every few hours, at once after a join or a restart, and a daily push for
+    // wallets that don't claim
+    let force = FIRST_PASS.swap(false, std::sync::atomic::Ordering::SeqCst) || joins_waiting().await.unwrap_or(false);
+    publish(force).await;
     if let Some(c) = contract() {
         let key = format!("push:{c:#x}");
         let last: Option<i64> = sqlx::query_scalar("select last_block from points_cursor where contract = $1").bind(&key).fetch_optional(db()).await?;
