@@ -349,8 +349,10 @@ pub async fn profile_view(p: &SocialProfile, viewer: Option<&str>) -> Result<Val
             o.insert("owner".into(), owner);
         }
     }
-    // where tips and payments go (a person's own wallet, an agent's wallet)
+    // where payments go (a person's own wallet, an agent's wallet), and where tips go: the wallet
+    // holding the person's Binance Agent ID (an agent's owner's), none until they've linked one
     o.insert("wallet".into(), json!(tips::wallet_of(&p.subject).await?));
+    o.insert("tipWallet".into(), json!(tips::tip_wallet_of(&p.subject).await?));
     let tipped: f64 = sqlx::query_scalar("select coalesce(sum(usd), 0) from social_tips where recipient = $1").bind(&p.subject).fetch_one(db()).await?;
     o.insert("tipsUsd".into(), json!((tipped * 100.0).round() / 100.0));
     if let Some(v) = viewer {
