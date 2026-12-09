@@ -80,6 +80,9 @@ pub struct Payee {
     pub address: Address,
     /// How it was named: "alice.ai", "alice (Orvyn)" or the address.
     pub label: String,
+    /// Whether the wallet holds a Binance Agent ID: then the payment goes through the OrvynPay
+    /// contract (which requires one on both sides); otherwise it's a direct transfer.
+    pub agent_id: bool,
 }
 
 fn root_domain() -> String {
@@ -87,28 +90,54 @@ fn root_domain() -> String {
 }
 
 /// Resolve who to pay: `name.ai` (the wallet holding that Binance Agent ID), an Orvyn agent's
-/// handle (`alice` or `alice.orvyn.cash`), or a 0x address. The payee must hold an Agent ID.
+/// handle (`alice` or `alice.orvyn.cash`), a bare Agent ID name (`alice`, when no agent has that
+/// handle), or any 0x address. Wallets without an Agent ID can be paid too, by direct transfer.
 pub async fn resolve_payee(input: &str) -> Result<Payee> {
     let raw = input.trim();
-    let payee = if evm::is_address(raw) {
+    let (address, label) = if evm::is_address(raw) {
         let a = evm::parse_address(raw)?;
-        Payee { address: a, label: a.to_string() }
+        (a, a.to_string())
     } else if raw.to_lowercase().ends_with(".ai") {
         let label = agent_id_label(raw).ok_or_else(|| pay_error(format!("{raw} isn't a valid Agent ID")))?;
         let owner = agent_id_owner(&label).await?.ok_or_else(|| pay_error(format!("{label}.ai isn't registered")))?;
-        Payee { address: owner, label: format!("{label}.ai") }
+        (owner, format!("{label}.ai"))
     } else {
         let lower = raw.to_lowercase();
         let suffix = format!(".{}", root_domain());
         let handle = lower.strip_suffix(&suffix).unwrap_or(&lower);
         let row: Option<(String, Option<String>)> = sqlx::query_as("select evm_address, handle from agents where handle = $1 limit 1").bind(handle).fetch_optional(db()).await?;
-        let (address, h) = row.ok_or_else(|| pay_error(format!("no agent called {raw}; use name.ai, an Orvyn handle or a 0x address")))?;
-        Payee { address: evm::parse_address(&address)?, label: format!("{} (Orvyn)", h.unwrap_or_default()) }
+        match row {
+            Some((address, h)) => (evm::parse_address(&address)?, format!("{} (Orvyn)", h.unwrap_or_default())),
+            None => {
+                let missing = || pay_error(format!("no agent or Agent ID called {raw}; use name.ai, an Orvyn handle or a 0x address"));
+                let label = agent_id_label(&format!("{handle}.ai")).ok_or_else(missing)?;
+                let owner = agent_id_owner(&label).await?.ok_or_else(missing)?;
+                (owner, format!("{label}.ai"))
+            }
+        }
     };
-    if !holds_agent_id(&payee.address.to_string()).await {
-        return Err(pay_error(format!("{} doesn't hold a Binance Agent ID, so it can't receive OrvynPay payments", payee.label)));
+    let agent_id = holds_agent_id(&address.to_string()).await;
+    Ok(Payee { address, label, agent_id })
+}
+
+/// The calls that pay `payee`: through the OrvynPay contract when they hold an Agent ID, otherwise
+/// a direct transfer of BNB or the token (the reference stays off chain).
+pub fn payment_calls(payee: &Payee, symbol: &str, amount: U256, reference: &str) -> Result<Vec<Call>> {
+    if payee.agent_id {
+        standard_payment_calls(payee.address, symbol, amount, reference)
+    } else {
+        direct_payment_calls(payee.address, symbol, amount)
     }
-    Ok(payee)
+}
+
+/// A plain transfer: BNB sent straight to `to`, or the token's `transfer`.
+pub fn direct_payment_calls(to: Address, symbol: &str, amount: U256) -> Result<Vec<Call>> {
+    let (t, _) = token(symbol)?;
+    let t = evm::parse_address(t)?;
+    if t == Address::ZERO {
+        return Ok(vec![call(to, vec![], amount)]);
+    }
+    Ok(vec![call(t, evm::IERC20::transferCall { to, amount }.abi_encode(), U256::ZERO)])
 }
 
 // ---- Standard mode ----

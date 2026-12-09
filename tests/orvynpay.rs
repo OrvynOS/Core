@@ -177,3 +177,23 @@ async fn proves_with_the_circuit_build() {
         std::fs::write(format!("{dir}/public.json"), serde_json::to_string(&public).unwrap()).unwrap();
     }
 }
+
+/// A wallet without an Agent ID gets a direct transfer: BNB straight to it, or the token's transfer.
+#[test]
+fn pays_wallets_without_an_agent_id_directly() {
+    let to: Address = "0x3333333333333333333333333333333333333333".parse().unwrap();
+    let wallet = Payee { address: to, label: to.to_string(), agent_id: false };
+    let amount = U256::from(5) * U256::from(10).pow(U256::from(18));
+    let usdt = payment_calls(&wallet, "USDT", amount, "invoice #42").unwrap();
+    assert_eq!(usdt.len(), 1);
+    assert_eq!(usdt[0].to.to_lowercase(), "0x55d398326f99059ff775485246999027b3197955");
+    assert_eq!(usdt[0].value, "0");
+    // transfer(address,uint256)
+    assert!(usdt[0].data.starts_with("0xa9059cbb000000000000000000000000333333333333333333333333333333333333333"));
+    let bnb = payment_calls(&wallet, "BNB", U256::from(10).pow(U256::from(16)), "tip").unwrap();
+    assert_eq!(bnb.len(), 1);
+    assert_eq!(bnb[0].to.to_lowercase(), format!("{to:#x}"));
+    assert_eq!(bnb[0].data, "0x");
+    assert_eq!(bnb[0].value, "10000000000000000");
+}
+
