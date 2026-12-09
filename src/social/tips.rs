@@ -77,7 +77,9 @@ pub async fn prepare(subject: &str, to: &str, chain: &str, symbol: &str, amount:
     } else {
         money::send_call(chain, symbol, amount, from, &wallet)?
     };
-    Ok(json!({ "to": wallet, "handle": them.handle, "chain": chain, "symbol": symbol, "amount": amount, "calls": calls }))
+    // the same transfer as a request for the person's own AI agent (signed in with an Agent ID)
+    let agentic = crate::trading::agentic_calls(&calls, from, &["Send the tip"])?;
+    Ok(json!({ "to": wallet, "handle": them.handle, "chain": chain, "symbol": symbol, "amount": amount, "calls": calls, "agentic": agentic }))
 }
 
 /// What a coin is worth in dollars.
