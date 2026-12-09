@@ -330,6 +330,13 @@
       "when": 1797200000000,
       "tag": "0046_x_quest_post_2",
       "breakpoints": true
+    },
+    {
+      "idx": 47,
+      "version": "7",
+      "when": 1797300000000,
+      "tag": "0047_points_bonus",
+      "breakpoints": true
     }
   ]
 }

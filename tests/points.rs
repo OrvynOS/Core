@@ -153,3 +153,39 @@ async fn joining_needs_an_agent_id_not_an_ens_name() {
     let s = points::summary(eve).await.unwrap();
     assert_eq!(s["chain"]["agentIdWallet"], serde_json::Value::Null, "{s}");
 }
+
+/// Bonus points: an admin gives points with a reason; they count in the person's total and show
+/// with the reason; an unknown name means nothing is given to anyone.
+#[tokio::test]
+async fn bonus_points_count_with_their_reason() {
+    let _turn = TURN.lock().await;
+    support::test_env(&[("BSC_RPC_URL", &support::zero_rpc())]);
+    let pool = support::fresh_db().await;
+    orvyn_core::db::use_database(pool);
+    let db = orvyn_core::db::db();
+    let acct = |n: u32| format!("0x{n:040x}");
+    let (admin, ann, bob) = (acct(0xbad), acct(0xb0a1), acct(0xb0b2));
+    for a in [&admin, &ann, &bob] {
+        sqlx::query("insert into users (account_id, sign_in_method) values ($1, 'wallet')").bind(a).execute(db).await.unwrap();
+    }
+    let total = async |a: &str| points::summary(a).await.unwrap()["total"].as_i64().unwrap();
+
+    // bad requests give nothing
+    assert!(points::grant_bonus(&admin, &[ann.clone()], false, 0, "thanks").await.is_err());
+    assert!(points::grant_bonus(&admin, &[ann.clone()], false, 10, "no").await.is_err());
+    let err = points::grant_bonus(&admin, &[ann.clone(), "nobody.ai".into()], false, 10, "Thanks for testing").await.unwrap_err();
+    assert!(err.message.contains("nobody.ai"), "{}", err.message);
+    assert_eq!(total(&ann).await, 0, "an unknown name means nobody gets anything");
+
+    // two people, the same person twice counts once
+    let r = points::grant_bonus(&admin, &[ann.clone(), bob.clone(), ann.to_uppercase().replace("0X", "0x")], false, 250, "Thanks for testing Orvyn").await.unwrap();
+    assert_eq!(r["granted"], json!(2));
+    assert_eq!(total(&ann).await, 250);
+    assert_eq!(total(&bob).await, 250);
+    let s = points::summary(&ann).await.unwrap();
+    let recent = &s["recent"][0];
+    assert_eq!((recent["kind"].as_str(), recent["points"].as_i64(), recent["note"].as_str()), (Some("bonus"), Some(250), Some("Thanks for testing Orvyn")));
+
+    let list = points::bonuses(50).await.unwrap();
+    assert_eq!((list["total"].as_i64(), list["people"].as_i64(), list["grants"].as_array().unwrap().len()), (Some(500), Some(2), 2));
+}

@@ -423,6 +423,86 @@ pub async fn sweep() -> Result<()> {
     Ok(())
 }
 
+// ---------- bonus points (admins) ----------
+
+const BONUS_MAX: i64 = 100_000;
+const BONUS_MANY: usize = 1_000;
+
+/// Give `points` to people, with a reason (admins only; the route checks). `targets` are Orvyn IDs
+/// (alice.ai, alice.bnb) or account addresses; `everyone` is every account that has joined Orvyn
+/// Points on chain. Nothing is given unless every name is found. The points go on chain at once.
+pub async fn grant_bonus(by: &str, targets: &[String], everyone: bool, points: i64, reason: &str) -> Result<Value> {
+    if !(1..=BONUS_MAX).contains(&points) {
+        return Err(Error::invalid(format!("points: 1 to {BONUS_MAX}")));
+    }
+    let reason = reason.trim();
+    if !(3..=200).contains(&reason.chars().count()) {
+        return Err(Error::invalid("reason: say why, in 3 to 200 characters (people see it)"));
+    }
+    let mut accounts: Vec<String> = vec![];
+    if everyone {
+        let q = format!("select distinct {} from points_members m", wallet("m.wallet"));
+        let rows: Vec<(Option<String>,)> = sqlx::query_as(&q).fetch_all(db()).await?;
+        accounts.extend(rows.into_iter().filter_map(|r| r.0));
+    } else {
+        let mut missing = vec![];
+        for t in targets.iter().map(|t| t.trim()).filter(|t| !t.is_empty()) {
+            match resolve_code(t).await? {
+                Some(a) => accounts.push(a),
+                None => missing.push(t.to_string()),
+            }
+        }
+        if !missing.is_empty() {
+            return Err(Error::invalid(format!("No account for {}. Nothing was given.", missing.join(", "))));
+        }
+    }
+    accounts.sort();
+    accounts.dedup();
+    if accounts.is_empty() {
+        return Err(Error::invalid("Nobody to give points to."));
+    }
+    if accounts.len() > BONUS_MANY {
+        return Err(Error::invalid(format!("At most {BONUS_MANY} people at once.")));
+    }
+    let mut tx = db().begin().await?;
+    for a in &accounts {
+        let id: i64 = sqlx::query_scalar("insert into points_bonuses (account, points, reason, granted_by) values ($1, $2, $3, $4) returning id")
+            .bind(a)
+            .bind(points as i32)
+            .bind(reason)
+            .bind(by.to_lowercase())
+            .fetch_one(&mut *tx)
+            .await?;
+        sqlx::query("insert into points_ledger (account, kind, points, ref, at) values ($1, 'bonus', $2, $3, now())")
+            .bind(a)
+            .bind(points as i32)
+            .bind(format!("bonus:{id}"))
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    // claimable now, not at the next epoch
+    tokio::spawn(publish(true));
+    Ok(json!({ "granted": accounts.len(), "points": points, "reason": reason }))
+}
+
+/// The latest bonus grants, newest first, with each person's Orvyn ID where they have one.
+pub async fn bonuses(limit: i64) -> Result<Value> {
+    let rows: Vec<(i64, String, i32, String, String, DateTime<Utc>)> =
+        sqlx::query_as("select id, account, points, reason, granted_by, created_at from points_bonuses order by id desc limit $1").bind(limit.clamp(1, 500)).fetch_all(db()).await?;
+    let mut who: Vec<String> = rows.iter().flat_map(|r| [r.1.clone(), r.4.clone()]).collect();
+    who.sort();
+    who.dedup();
+    let names: std::collections::HashMap<String, String> = crate::agentid::names_of(&who).await?.into_iter().map(|(a, n)| (a.to_lowercase(), n)).collect();
+    let name = |a: &str| names.get(&a.to_lowercase()).map(|n| crate::agentid::full_name(n)).unwrap_or_else(|| a.to_string());
+    let total: (Option<i64>, i64) = sqlx::query_as("select sum(points)::bigint, count(distinct account) from points_bonuses").fetch_one(db()).await?;
+    Ok(json!({
+        "total": total.0.unwrap_or(0),
+        "people": total.1,
+        "grants": rows.iter().map(|(id, a, p, r, by, at)| json!({ "id": id, "account": a, "name": name(a), "points": p, "reason": r, "by": name(by), "at": crate::public::iso(*at) })).collect::<Vec<_>>(),
+    }))
+}
+
 // ---------- people ----------
 
 /// An account's referral code: its Orvyn ID (alice.ai, alice.eth) if it has one, else its address.
@@ -543,7 +623,13 @@ pub async fn summary(account: &str) -> Result<Value> {
     .bind(&account)
     .fetch_all(db())
     .await?;
-    let recent: Vec<(String, i32, String, DateTime<Utc>)> = sqlx::query_as("select kind, points, ref, at from points_ledger where account = $1 order by at desc, id desc limit 30").bind(&account).fetch_all(db()).await?;
+    // a bonus carries the reason Orvyn gave it
+    let recent: Vec<(String, i32, String, DateTime<Utc>, Option<String>)> = sqlx::query_as(
+        "select l.kind, l.points, l.ref, l.at, b.reason from points_ledger l left join points_bonuses b on l.kind = 'bonus' and l.ref = 'bonus:' || b.id where l.account = $1 order by l.at desc, l.id desc limit 30",
+    )
+    .bind(&account)
+    .fetch_all(db())
+    .await?;
     let referred: Vec<(String,)> = sqlx::query_as("select account from points_referrals where referrer = $1").bind(&account).fetch_all(db()).await?;
     let rewarded: i64 = sqlx::query_scalar("select count(*) from points_ledger where account = $1 and kind = 'referral'").bind(&account).fetch_one(db()).await?;
     let referred_by: Option<String> = sqlx::query_scalar("select referrer from points_referrals where account = $1").bind(&account).fetch_optional(db()).await?;
@@ -557,7 +643,7 @@ pub async fn summary(account: &str) -> Result<Value> {
         "rank": rank,
         "quests": counts.into_iter().map(|(k, ever, today)| json!({ "kind": k, "ever": ever, "today": today })).collect::<Vec<_>>(),
         "byKind": by_kind.into_iter().map(|(k, p)| json!({ "kind": k, "points": p })).collect::<Vec<_>>(),
-        "recent": recent.into_iter().map(|(k, p, r, at)| json!({ "kind": k, "points": p, "ref": r, "at": crate::public::iso(at) })).collect::<Vec<_>>(),
+        "recent": recent.into_iter().map(|(k, p, r, at, note)| json!({ "kind": k, "points": p, "ref": r, "at": crate::public::iso(at), "note": note })).collect::<Vec<_>>(),
         "referral": {
             "code": code,
             "link": format!("https://orvyn.cash/?ref={}", urlencoding(&code)),
