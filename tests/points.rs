@@ -88,7 +88,15 @@ async fn points_for_activity_joins_and_referrals() {
     sqlx::query("insert into points_checkins (wallet, day, tx) values ($1, $2, '0x3')").bind(&agentic).bind(day).execute(db).await.unwrap();
     points::award().await.unwrap();
     assert_eq!(total(&ann).await, 310);
-    assert_eq!(points::summary(&ann).await.unwrap()["chain"]["checkedInToday"], true);
+    let s = points::summary(&ann).await.unwrap();
+    assert_eq!((s["chain"]["checkedInToday"].clone(), s["chain"]["streak"].clone()), (json!(true), json!(1)));
+    // Bob was referred by Ann and qualified: one invite for her, none waiting; she tops the inviters
+    assert_eq!((s["referral"]["referred"].clone(), s["referral"]["pending"].clone()), (json!(1), json!(0)));
+    assert!(s["referral"]["link"].as_str().unwrap().starts_with("https://quest.orvyn.cash/?ref="));
+    let inv = points::inviters_page(10, 0, Some(&ann)).await.unwrap();
+    assert_eq!((inv["you"]["invites"].clone(), inv["you"]["rank"].clone()), (json!(1), json!(1)));
+    assert!(inv["top"].as_array().unwrap().iter().any(|r| r["name"] == "ann.ai" && r["invites"] == 1 && r["you"] == true));
+    assert_eq!(points::inviters_page(10, 0, Some(&bob)).await.unwrap()["you"], json!(null));
 
     // the leaderboard counts points on chain only: nothing there until OrvynPoints credits a wallet
     // (the tests in this file share one database, so only this test's own wallets are checked)
@@ -217,4 +225,13 @@ async fn bonus_points_count_with_their_reason() {
     let all = p1["total"].as_i64().unwrap();
     assert!(all >= 2);
     assert_eq!(points::leaderboard_page(1, all, None).await.unwrap()["top"].as_array().unwrap().len(), 0, "past the end");
+}
+
+#[test]
+fn check_in_streaks_count_days_in_a_row() {
+    use points::check_in_streak as streak;
+    assert_eq!(streak(&[], 100), 0);
+    assert_eq!(streak(&[100, 99, 98, 96], 100), 3, "today and the two days before");
+    assert_eq!(streak(&[99, 98], 100), 2, "today still to do: the streak holds");
+    assert_eq!(streak(&[98, 97], 100), 0, "a day missed");
 }

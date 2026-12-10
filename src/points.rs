@@ -639,6 +639,9 @@ pub async fn summary(account: &str) -> Result<Value> {
     let checked_in: bool = sqlx::query_scalar("select exists (select 1 from points_checkins where wallet = any($1) and day = $2)").bind(&joined).bind(today).fetch_one(db()).await?;
     let from = joined.first().cloned().or(agent_id_wallet.clone());
     let code = code_of(&account).await?;
+    // days in a row with a check-in, up to today (or yesterday, if today's is still to do)
+    let days: Vec<i64> = sqlx::query_scalar("select distinct day from points_checkins where wallet = any($1) and day > $2 - 400 order by day desc").bind(&joined).bind(today).fetch_all(db()).await?;
+    let streak = check_in_streak(&days, today);
     Ok(json!({
         "total": total,
         "rank": rank,
@@ -647,9 +650,11 @@ pub async fn summary(account: &str) -> Result<Value> {
         "recent": recent.into_iter().map(|(k, p, r, at, note)| json!({ "kind": k, "points": p, "ref": r, "at": crate::public::iso(at), "note": note })).collect::<Vec<_>>(),
         "referral": {
             "code": code,
-            "link": format!("https://orvyn.cash/?ref={}", urlencoding(&code)),
+            "link": quest_url(&format!("/?ref={}", urlencoding(&code))),
             "referred": referred.len(),
             "rewarded": rewarded,
+            // referred, but not yet qualified (an Agent ID linked and joined on chain)
+            "pending": (referred.len() as i64 - rewarded).max(0),
             "referredBy": match referred_by { Some(r) => Some(code_of(&r).await?), None => None },
         },
         "chain": {
@@ -658,6 +663,7 @@ pub async fn summary(account: &str) -> Result<Value> {
             "wallets": joined,
             "agentIdWallet": agent_id_wallet,
             "checkedInToday": checked_in,
+            "streak": streak,
             "join": if joined.is_empty() { join_call(Some(&account), from.as_deref()).await.ok() } else { None },
             "checkIn": if !joined.is_empty() && !checked_in { checkin_call(from.as_deref()).ok() } else { None },
             // only the wallet holding their Agent ID (.ai) claims and redeems
@@ -667,6 +673,70 @@ pub async fn summary(account: &str) -> Result<Value> {
             "orders": crate::points_chain::orders(&joined.iter().cloned().chain(agent_id_wallet.clone()).collect::<Vec<_>>()).await?,
         },
         "rules": rules(),
+    }))
+}
+
+/// Days in a row ending today, or yesterday when today's check-in is still to do. `days` are
+/// distinct day numbers, newest first.
+pub fn check_in_streak(days: &[i64], today: i64) -> i64 {
+    let mut expect = match days.first() {
+        Some(&d) if d == today || d == today - 1 => d,
+        _ => return 0,
+    };
+    let mut n = 0;
+    for &d in days {
+        if d != expect {
+            break;
+        }
+        n += 1;
+        expect -= 1;
+    }
+    n
+}
+
+/// Orvyn Quests (quest.orvyn.cash), where points and quests live, with `rest` (a path, query or
+/// anchor) after it.
+pub fn quest_url(rest: &str) -> String {
+    let base = std::env::var("ORVYN_QUEST_URL").ok().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "https://quest.orvyn.cash".into());
+    format!("{}{rest}", base.trim().trim_end_matches('/'))
+}
+
+/// The people who brought the most others, by qualified invites (each paid its one-time referral
+/// bonus: the person linked an Agent ID and joined on chain). A page at a time, like the leaderboard.
+pub async fn inviters_page(limit: i64, offset: i64, viewer: Option<&str>) -> Result<Value> {
+    let (limit, offset) = (limit.clamp(1, 100), offset.max(0));
+    let rows: Vec<(String, i64)> = sqlx::query_as("select account, count(*)::bigint from points_ledger where kind = 'referral' group by account order by 2 desc, min(at), account limit $1 offset $2")
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(db())
+        .await?;
+    let total: i64 = sqlx::query_scalar("select count(distinct account) from points_ledger where kind = 'referral'").fetch_one(db()).await?;
+    let accounts: Vec<String> = rows.iter().map(|r| r.0.clone()).collect();
+    let names: std::collections::HashMap<String, String> = crate::agentid::names_of(&accounts).await?.into_iter().map(|(a, n)| (a.to_lowercase(), n)).collect();
+    let me = viewer.map(str::to_lowercase);
+    let mine: Option<(i64, i64)> = match &me {
+        Some(m) => {
+            let n: i64 = sqlx::query_scalar("select count(*) from points_ledger where kind = 'referral' and account = $1").bind(m).fetch_one(db()).await?;
+            if n == 0 {
+                None
+            } else {
+                let above: i64 = sqlx::query_scalar("select count(*) from (select 1 from points_ledger where kind = 'referral' group by account having count(*) > $1) x").bind(n).fetch_one(db()).await?;
+                Some((above + 1, n))
+            }
+        }
+        None => None,
+    };
+    Ok(json!({
+        "total": total,
+        "offset": offset,
+        "limit": limit,
+        "you": mine.map(|(rank, invites)| json!({ "rank": rank, "invites": invites })),
+        "top": rows.into_iter().enumerate().map(|(i, (a, n))| json!({
+            "rank": offset + i as i64 + 1,
+            "name": names.get(&a.to_lowercase()).cloned().unwrap_or_else(|| format!("{}…{}", &a[..6.min(a.len())], &a[a.len().saturating_sub(4)..])),
+            "invites": n,
+            "you": me.as_deref() == Some(a.to_lowercase().as_str()),
+        })).collect::<Vec<_>>(),
     }))
 }
 

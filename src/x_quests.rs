@@ -44,14 +44,9 @@ fn redirect_uri() -> String {
     var("X_REDIRECT_URI").unwrap_or_else(|| format!("{}/api/points/x/callback", crate::binance::api_base()))
 }
 
-/// The Points page on the app, with `rest` (a query or anchor) after it.
+/// Orvyn Quests (quest.orvyn.cash, where the Points page lives), with `rest` (a query or anchor) after it.
 pub fn points_url(rest: &str) -> String {
-    app_url(&format!("/points{rest}"))
-}
-
-fn app_url(path: &str) -> String {
-    let base = var("ORVYN_APP_URL").unwrap_or_else(|| "https://app.orvyn.cash".into());
-    format!("{}{path}", base.trim_end_matches('/'))
+    crate::points::quest_url(&format!("/{rest}"))
 }
 
 fn x_error(m: impl Into<String>) -> Error {
