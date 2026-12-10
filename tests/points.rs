@@ -112,6 +112,25 @@ async fn points_for_activity_joins_and_referrals() {
     assert_eq!(rows, vec![("ann.ai".into(), 1_000_300, false), ("0x0000…feed".into(), 1_000_200, false), ("bob.ai".into(), 1_000_150, true)], "on-chain totals, not the 310 off chain");
     let (ra, rb) = (points::summary(&ann).await.unwrap()["rank"].as_i64().unwrap(), points::summary(&bob).await.unwrap()["rank"].as_i64().unwrap());
     assert_eq!(rb - ra, 2, "the same ranks as the leaderboard");
+
+    // "Start here" pays 1 USDT once it's all done: Ann has her Agent ID, joined, points on chain and a
+    // qualified invite, but not X yet
+    points::record_starters().await.unwrap();
+    assert_eq!(points::starter_of(&ann).await.unwrap(), None, "X not connected yet");
+    sqlx::query("insert into points_ledger (account, kind, points, ref, at) values ($1, 'x', 50, 'x:ann', now()), ($1, 'xfollow', 25, 'xfollow:ann', now())").bind(&ann).execute(db).await.unwrap();
+    points::record_starters().await.unwrap();
+    let st = points::starter_of(&ann).await.unwrap().expect("finished");
+    assert_eq!((st["usdt"].as_str(), st["wallet"].as_str(), st["paidTx"].clone()), (Some("1"), Some(agentic.as_str()), json!(null)));
+    assert_eq!(points::starter_of(&bob).await.unwrap(), None, "Bob has invited nobody");
+    assert_eq!(points::record_starters().await.unwrap(), 0, "once each");
+    let list = points::starters(100).await.unwrap();
+    assert!(list["people"].as_array().unwrap().iter().any(|p| p["account"] == ann.as_str() && p["name"] == "ann.ai" && p["paidTx"].is_null()));
+    // paid in a batch, with its transaction
+    assert!(points::mark_starters_paid(&bob, &[ann.clone()], "0x123").await.is_err());
+    let tx = format!("0x{}", "ab".repeat(32));
+    assert_eq!(points::mark_starters_paid(&bob, &[ann.clone()], &tx).await.unwrap(), 1);
+    assert_eq!(points::mark_starters_paid(&bob, &[ann.clone()], &tx).await.unwrap(), 0, "already paid");
+    assert_eq!(points::summary(&ann).await.unwrap()["starter"]["paidTx"], json!(tx));
     assert_eq!(points::rules().as_array().unwrap().len(), points::RULES.len());
 }
 

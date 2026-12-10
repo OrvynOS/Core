@@ -405,6 +405,9 @@ pub async fn sweep() -> Result<()> {
     }
     link_chain_referrals().await?;
     award().await?;
+    if let Err(e) = record_starters().await {
+        eprintln!("[points] start here: {}", e.message);
+    }
     // on chain: a new root every few hours, at once after a join or a restart, and a daily push for
     // wallets that don't claim
     let force = FIRST_PASS.swap(false, std::sync::atomic::Ordering::SeqCst) || joins_waiting().await.unwrap_or(false);
@@ -421,6 +424,85 @@ pub async fn sweep() -> Result<()> {
         }
     }
     Ok(())
+}
+
+// ---------- 1 USDT for finishing "Start here" ----------
+
+/// What finishing Orvyn Quests' "Start here" pays, once per person: in USDT, sent by Orvyn in batches.
+pub const STARTER_USDT: &str = "1";
+
+/// Record everyone who has finished "Start here" and isn't recorded yet: a Binance Agent ID linked,
+/// that wallet joined on chain and credited points on chain, X connected and @OrvynOS followed, and a
+/// qualified invite. Returns how many were added.
+pub async fn record_starters() -> Result<u64> {
+    let n = sqlx::query(
+        "insert into quest_usdt_rewards (account, wallet)
+         select r.account, lower(k.wallet)
+           from (select distinct account from points_ledger where kind = 'referral') r
+           join agent_id_links k on k.holder = 'user:' || r.account and k.label not like '%.eth' and k.label not like '%.bnb'
+          where exists (select 1 from points_ledger where account = r.account and kind = 'x')
+            and exists (select 1 from points_ledger where account = r.account and kind = 'xfollow')
+            and exists (select 1 from points_members m where lower(m.wallet) = lower(k.wallet))
+            and exists (select 1 from points_wallets w where w.wallet = lower(k.wallet) and w.credited > 0)
+         on conflict (account) do nothing",
+    )
+    .execute(db())
+    .await?;
+    Ok(n.rows_affected())
+}
+
+/// Where one person's 1 USDT stands: None until they finish "Start here".
+pub async fn starter_of(account: &str) -> Result<Option<Value>> {
+    let row: Option<(String, DateTime<Utc>, Option<String>, Option<DateTime<Utc>>)> =
+        sqlx::query_as("select wallet, completed_at, paid_tx, paid_at from quest_usdt_rewards where account = $1").bind(account.to_lowercase()).fetch_optional(db()).await?;
+    Ok(row.map(|(wallet, done, tx, paid)| {
+        json!({ "usdt": STARTER_USDT, "wallet": wallet, "completedAt": crate::public::iso(done), "paidTx": tx, "paidAt": paid.map(crate::public::iso) })
+    }))
+}
+
+/// For admins: who finished "Start here", unpaid first (oldest first), then paid; with totals.
+pub async fn starters(limit: i64) -> Result<Value> {
+    let rows: Vec<(String, String, DateTime<Utc>, Option<String>, Option<DateTime<Utc>>)> = sqlx::query_as(
+        "select account, wallet, completed_at, paid_tx, paid_at from quest_usdt_rewards order by (paid_tx is not null), case when paid_tx is null then completed_at end asc, paid_at desc limit $1",
+    )
+    .bind(limit.clamp(1, 1000))
+    .fetch_all(db())
+    .await?;
+    let (unpaid, paid): (i64, i64) = sqlx::query_as("select count(*) filter (where paid_tx is null), count(*) filter (where paid_tx is not null) from quest_usdt_rewards").fetch_one(db()).await?;
+    let accounts: Vec<String> = rows.iter().map(|r| r.0.clone()).collect();
+    let names: std::collections::HashMap<String, String> = crate::agentid::names_of(&accounts).await?.into_iter().map(|(a, n)| (a.to_lowercase(), n)).collect();
+    Ok(json!({
+        "usdt": STARTER_USDT,
+        "unpaid": unpaid,
+        "paid": paid,
+        "people": rows.into_iter().map(|(a, w, done, tx, at)| json!({
+            "account": a,
+            "name": names.get(&a.to_lowercase()).cloned(),
+            "wallet": w,
+            "completedAt": crate::public::iso(done),
+            "paidTx": tx,
+            "paidAt": at.map(crate::public::iso),
+        })).collect::<Vec<_>>(),
+    }))
+}
+
+/// For admins: mark people paid with the batch's transaction hash. Only unpaid ones change.
+pub async fn mark_starters_paid(by: &str, accounts: &[String], tx: &str) -> Result<u64> {
+    let tx = tx.trim().to_lowercase();
+    if tx.len() != 66 || !tx.starts_with("0x") || !tx[2..].chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(Error::invalid("The transaction hash should be 0x and 64 hex characters."));
+    }
+    let accounts: Vec<String> = accounts.iter().map(|a| a.trim().to_lowercase()).filter(|a| !a.is_empty()).collect();
+    if accounts.is_empty() || accounts.len() > 1000 {
+        return Err(Error::invalid("Pick 1 to 1,000 people to mark paid."));
+    }
+    let n = sqlx::query("update quest_usdt_rewards set paid_tx = $2, paid_at = now(), paid_by = $3 where account = any($1) and paid_tx is null")
+        .bind(&accounts)
+        .bind(&tx)
+        .bind(by.to_lowercase())
+        .execute(db())
+        .await?;
+    Ok(n.rows_affected())
 }
 
 // ---------- bonus points (admins) ----------
@@ -645,6 +727,8 @@ pub async fn summary(account: &str) -> Result<Value> {
     Ok(json!({
         "total": total,
         "rank": rank,
+        // 1 USDT for finishing "Start here": recorded by the sweep, paid by Orvyn in batches
+        "starter": starter_of(&account).await?,
         "quests": counts.into_iter().map(|(k, ever, today)| json!({ "kind": k, "ever": ever, "today": today })).collect::<Vec<_>>(),
         "byKind": by_kind.into_iter().map(|(k, p)| json!({ "kind": k, "points": p })).collect::<Vec<_>>(),
         "recent": recent.into_iter().map(|(k, p, r, at, note)| json!({ "kind": k, "points": p, "ref": r, "at": crate::public::iso(at), "note": note })).collect::<Vec<_>>(),
