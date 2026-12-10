@@ -90,9 +90,20 @@ async fn points_for_activity_joins_and_referrals() {
     assert_eq!(total(&ann).await, 310);
     assert_eq!(points::summary(&ann).await.unwrap()["chain"]["checkedInToday"], true);
 
-    // the leaderboard names people by their Orvyn ID
-    let top = points::leaderboard(10).await.unwrap();
-    assert_eq!((top["top"][0]["name"].clone(), top["top"][0]["points"].clone(), top["members"].clone()), (json!("ann.ai"), json!(310), json!(2)));
+    // the leaderboard counts points on chain only: nothing there until OrvynPoints credits a wallet
+    // (the tests in this file share one database, so only this test's own wallets are checked)
+    let before = points::leaderboard(10).await.unwrap()["total"].as_i64().unwrap();
+    assert_eq!(points::summary(&ann).await.unwrap()["rank"], json!(null));
+    // once credited, people show by their Orvyn ID; a wallet with no Agent ID by its address
+    for (w, p) in [(agentic.clone(), 1_000_300i64), (acct(0xbb), 1_000_150), (acct(0xfeed), 1_000_200)] {
+        sqlx::query("insert into points_wallets (wallet, credited) values ($1, $2)").bind(w).bind(p).execute(db).await.unwrap();
+    }
+    let top = points::leaderboard_page(100, 0, Some(&bob)).await.unwrap();
+    assert_eq!(top["total"].as_i64(), Some(before + 3));
+    let rows: Vec<_> = top["top"].as_array().unwrap().iter().filter(|r| (1_000_000..2_000_000).contains(&r["points"].as_i64().unwrap())).map(|r| (r["name"].as_str().unwrap().to_string(), r["points"].as_i64().unwrap(), r["you"].as_bool().unwrap())).collect();
+    assert_eq!(rows, vec![("ann.ai".into(), 1_000_300, false), ("0x0000…feed".into(), 1_000_200, false), ("bob.ai".into(), 1_000_150, true)], "on-chain totals, not the 310 off chain");
+    let (ra, rb) = (points::summary(&ann).await.unwrap()["rank"].as_i64().unwrap(), points::summary(&bob).await.unwrap()["rank"].as_i64().unwrap());
+    assert_eq!(rb - ra, 2, "the same ranks as the leaderboard");
     assert_eq!(points::rules().as_array().unwrap().len(), points::RULES.len());
 }
 
@@ -125,7 +136,8 @@ async fn allocation_names_wallets_and_proves_totals() {
     let agentic = "0x00000000000000000000000000000000000000dd";
     sqlx::query("insert into agent_id_links (label, holder, wallet, agentic) values ('dee', $1, $2, true)").bind(format!("user:{ann}")).bind(agentic).execute(db).await.unwrap();
     sqlx::query("insert into points_ledger (account, kind, points, ref, at) values ($1, 'post', 2, 'alloc:p1', now()), ($1, 'host', 50, 'alloc:h1', now()), ($2, 'post', 2, 'alloc:p2', now())").bind(ann).bind(bob).execute(db).await.unwrap();
-    let epoch = orvyn_core::points_chain::allocate().await.unwrap();
+    // forced: another test in this file (same database) may have just made an epoch
+    let epoch = orvyn_core::points_chain::allocate_now(true).await.unwrap();
     assert!(epoch.is_some());
     let epoch = epoch.unwrap();
     // Ann's points go to her Agent ID's wallet; Bob has no Agent ID, so his wait off chain
@@ -188,4 +200,21 @@ async fn bonus_points_count_with_their_reason() {
 
     let list = points::bonuses(50).await.unwrap();
     assert_eq!((list["total"].as_i64(), list["people"].as_i64(), list["grants"].as_array().unwrap().len()), (Some(500), Some(2), 2));
+
+    // bonus points are off chain: the leaderboard counts only what's credited on chain, a page at
+    // a time; ranks carry on across pages, the total counts every wallet, the viewer's row is marked
+    // (the tests in this file share one database: these two have more points on chain than any other)
+    assert_eq!(points::summary(&ann).await.unwrap()["rank"], json!(null));
+    for (who, wallet, p) in [(&ann, acct(0xa11), 5_000_250i64), (&bob, acct(0xb22), 5_000_260)] {
+        sqlx::query("insert into agent_id_links (label, holder, wallet, agentic) values ($1, $2, $3, true)").bind(&who[who.len() - 4..]).bind(format!("user:{who}")).bind(&wallet).execute(db).await.unwrap();
+        sqlx::query("insert into points_wallets (wallet, credited) values ($1, $2)").bind(&wallet).bind(p).execute(db).await.unwrap();
+    }
+    let p1 = points::leaderboard_page(1, 0, Some(&ann)).await.unwrap();
+    let p2 = points::leaderboard_page(1, 1, Some(&ann)).await.unwrap();
+    assert_eq!((p1["top"][0]["rank"].as_i64(), p1["top"][0]["points"].as_i64(), p1["top"][0]["you"].as_bool()), (Some(1), Some(5_000_260), Some(false)));
+    assert_eq!((p2["top"][0]["rank"].as_i64(), p2["top"][0]["points"].as_i64(), p2["top"][0]["you"].as_bool()), (Some(2), Some(5_000_250), Some(true)));
+    assert_eq!(points::summary(&ann).await.unwrap()["rank"].as_i64(), Some(2));
+    let all = p1["total"].as_i64().unwrap();
+    assert!(all >= 2);
+    assert_eq!(points::leaderboard_page(1, all, None).await.unwrap()["top"].as_array().unwrap().len(), 0, "past the end");
 }

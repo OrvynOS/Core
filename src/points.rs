@@ -494,7 +494,7 @@ pub async fn bonuses(limit: i64) -> Result<Value> {
     who.sort();
     who.dedup();
     let names: std::collections::HashMap<String, String> = crate::agentid::names_of(&who).await?.into_iter().map(|(a, n)| (a.to_lowercase(), n)).collect();
-    let name = |a: &str| names.get(&a.to_lowercase()).map(|n| crate::agentid::full_name(n)).unwrap_or_else(|| a.to_string());
+    let name = |a: &str| names.get(&a.to_lowercase()).cloned().unwrap_or_else(|| a.to_string());
     let total: (Option<i64>, i64) = sqlx::query_as("select sum(points)::bigint, count(distinct account) from points_bonuses").fetch_one(db()).await?;
     Ok(json!({
         "total": total.0.unwrap_or(0),
@@ -614,7 +614,8 @@ pub fn checkin_call(from: Option<&str>) -> Result<Value> {
 pub async fn summary(account: &str) -> Result<Value> {
     let account = account.to_lowercase();
     let total: i64 = sqlx::query_scalar("select coalesce(sum(points), 0)::bigint from points_ledger where account = $1").bind(&account).fetch_one(db()).await?;
-    let rank: i64 = sqlx::query_scalar("select count(*) + 1 from (select account from points_ledger group by account having sum(points) > $1) x").bind(total).fetch_one(db()).await?;
+    // rank on the leaderboard, which counts points on chain only (None until some are there)
+    let rank = onchain_rank(&account).await?;
     let by_kind: Vec<(String, i64)> = sqlx::query_as("select kind, sum(points)::bigint from points_ledger where account = $1 group by kind order by 2 desc").bind(&account).fetch_all(db()).await?;
     // for quests: how many times each kind has been earned, ever and today (UTC)
     let counts: Vec<(String, i64, i64)> = sqlx::query_as(
@@ -679,17 +680,53 @@ pub fn rules() -> Value {
 
 /// The top accounts, by their Orvyn ID where they have one.
 pub async fn leaderboard(limit: i64) -> Result<Value> {
-    let rows: Vec<(String, i64)> = sqlx::query_as("select account, sum(points)::bigint from points_ledger group by account order by 2 desc, min(created_at) limit $1").bind(limit.clamp(1, 100)).fetch_all(db()).await?;
-    let accounts: Vec<String> = rows.iter().map(|r| r.0.clone()).collect();
+    leaderboard_page(limit, 0, None).await
+}
+
+/// The account a points wallet belongs to (the person whose Agent ID it holds), if any.
+const WALLET_ACCOUNT: &str = "(select lower(substr(l.holder, 6)) from agent_id_links l where lower(l.wallet) = w.wallet and l.holder like 'user:%' limit 1)";
+
+/// One page of the leaderboard, by points on chain only: what OrvynPoints on BNB Chain has
+/// credited each wallet (claimed, or pushed by Orvyn), never the off-chain tally. `limit` wallets
+/// (1–100) from `offset`, how many there are in all, and, when `viewer` is given, which row is theirs.
+pub async fn leaderboard_page(limit: i64, offset: i64, viewer: Option<&str>) -> Result<Value> {
+    let (limit, offset) = (limit.clamp(1, 100), offset.max(0));
+    let rows: Vec<(String, i64, Option<String>)> = sqlx::query_as(&format!(
+        "select w.wallet, w.credited, {WALLET_ACCOUNT} from points_wallets w where w.credited > 0 order by w.credited desc, w.updated_at, w.wallet limit $1 offset $2"
+    ))
+    .bind(limit)
+    .bind(offset)
+    .fetch_all(db())
+    .await?;
+    let total: i64 = sqlx::query_scalar("select count(*) from points_wallets where credited > 0").fetch_one(db()).await?;
+    let accounts: Vec<String> = rows.iter().filter_map(|r| r.2.clone()).collect();
     let names: std::collections::HashMap<String, String> = crate::agentid::names_of(&accounts).await?.into_iter().map(|(a, n)| (a.to_lowercase(), n)).collect();
     let members: i64 = sqlx::query_scalar("select count(*) from points_members").fetch_one(db()).await?;
+    let me = viewer.map(str::to_lowercase);
+    let short = |w: &str| format!("{}…{}", &w[..6.min(w.len())], &w[w.len().saturating_sub(4)..]);
     Ok(json!({
+        "onChain": true,
         "members": members,
-        "top": rows.into_iter().enumerate().map(|(i, (a, p))| json!({
-            "rank": i + 1,
-            "name": names.get(&a).cloned().unwrap_or_else(|| format!("{}…{}", &a[..6.min(a.len())], &a[a.len().saturating_sub(4)..])),
+        "total": total,
+        "offset": offset,
+        "limit": limit,
+        "top": rows.into_iter().enumerate().map(|(i, (w, p, a))| json!({
+            "rank": offset + i as i64 + 1,
+            "name": a.as_ref().and_then(|a| names.get(a).cloned()).unwrap_or_else(|| short(&w)),
             "points": p,
+            "you": me.is_some() && (a.as_deref() == me.as_deref() || Some(w.as_str()) == me.as_deref()),
         })).collect::<Vec<_>>(),
     }))
+}
+
+/// Where an account stands on the on-chain leaderboard (its Agent ID wallet's credited points), or
+/// None until that wallet has points on chain.
+pub async fn onchain_rank(account: &str) -> Result<Option<i64>> {
+    let Some(wallet) = crate::points_chain::wallet_for(account).await? else { return Ok(None) };
+    let mine: i64 = sqlx::query_scalar("select credited from points_wallets where wallet = $1").bind(&wallet).fetch_optional(db()).await?.unwrap_or(0);
+    if mine <= 0 {
+        return Ok(None);
+    }
+    Ok(Some(sqlx::query_scalar("select count(*) + 1 from points_wallets where credited > $1").bind(mine).fetch_one(db()).await?))
 }
 
