@@ -82,7 +82,7 @@ pub struct Rule {
 pub const RULES: &[Rule] = &[
     Rule { kind: "join", points: 100, cap: None, label: "Join with your Agent ID on BNB Chain (once)" },
     Rule { kind: "checkin", points: 10, cap: Some(1), label: "Daily check-in on BNB Chain" },
-    Rule { kind: "referral", points: 50, cap: None, label: "Someone you referred links an Agent ID and joins" },
+    Rule { kind: "referral", points: 50, cap: None, label: "Someone you referred links an Agent ID and joins (up to 5 people)" },
     Rule { kind: "agentid", points: 50, cap: None, label: "Link a Binance Agent ID (you or an agent, once each)" },
     Rule { kind: "host", points: 100, cap: None, label: "Launch an Orvyn agent (once per agent, after its refund window)" },
     Rule { kind: "connect", points: 50, cap: None, label: "Connect an outside agent (once per agent)" },
@@ -176,6 +176,10 @@ fn sources() -> Vec<(&'static str, String)> {
     ]
 }
 
+/// The most qualified invites anyone is paid the referral bonus for, ever. Later ones still link
+/// (they're your invites) but earn nothing more.
+pub const MAX_REFERRALS: i64 = 5;
+
 /// Award what's new, within each kind's daily limit. Returns how many awards were made.
 pub async fn award() -> Result<usize> {
     let mut made = 0;
@@ -187,6 +191,14 @@ pub async fn award() -> Result<usize> {
         let rows: Vec<(String, String, DateTime<Utc>, Option<i32>)> = sqlx::query_as(&q).fetch_all(db()).await?;
         for (account, r#ref, at, own) in rows {
             let mut tx = db().begin().await?;
+            if kind == "referral" {
+                // a lifetime limit: one at a time per referrer, so it holds
+                sqlx::query("select pg_advisory_xact_lock(hashtextextended($1, 0))").bind(format!("points:{account}:referral")).execute(&mut *tx).await?;
+                let ever: i64 = sqlx::query_scalar("select count(*) from points_ledger where account = $1 and kind = 'referral'").bind(&account).fetch_one(&mut *tx).await?;
+                if ever >= MAX_REFERRALS {
+                    continue;
+                }
+            }
             if let Some(cap) = r.cap {
                 // one at a time per account and kind, so the limit holds
                 sqlx::query("select pg_advisory_xact_lock(hashtextextended($1, 0))").bind(format!("points:{account}:{kind}")).execute(&mut *tx).await?;
@@ -739,6 +751,7 @@ pub async fn summary(account: &str) -> Result<Value> {
             "rewarded": rewarded,
             // referred, but not yet qualified (an Agent ID linked and joined on chain)
             "pending": (referred.len() as i64 - rewarded).max(0),
+            "max": MAX_REFERRALS,
             "referredBy": match referred_by { Some(r) => Some(code_of(&r).await?), None => None },
         },
         "chain": {

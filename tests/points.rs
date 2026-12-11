@@ -94,7 +94,9 @@ async fn points_for_activity_joins_and_referrals() {
     assert_eq!((s["referral"]["referred"].clone(), s["referral"]["pending"].clone()), (json!(1), json!(0)));
     assert!(s["referral"]["link"].as_str().unwrap().starts_with("https://quest.orvyn.cash/?ref="));
     let inv = points::inviters_page(10, 0, Some(&ann)).await.unwrap();
-    assert_eq!((inv["you"]["invites"].clone(), inv["you"]["rank"].clone()), (json!(1), json!(1)));
+    // (other tests share this database, so only her invites and that she has a rank are checked)
+    assert_eq!(inv["you"]["invites"], json!(1));
+    assert!(inv["you"]["rank"].as_i64().unwrap() >= 1);
     assert!(inv["top"].as_array().unwrap().iter().any(|r| r["name"] == "ann.ai" && r["invites"] == 1 && r["you"] == true));
     assert_eq!(points::inviters_page(10, 0, Some(&bob)).await.unwrap()["you"], json!(null));
 
@@ -244,6 +246,21 @@ async fn bonus_points_count_with_their_reason() {
     let all = p1["total"].as_i64().unwrap();
     assert!(all >= 2);
     assert_eq!(points::leaderboard_page(1, all, None).await.unwrap()["top"].as_array().unwrap().len(), 0, "past the end");
+
+    // the referral bonus stops after 5 qualified invites
+    let ref_acct = acct(0xf00d);
+    sqlx::query("insert into users (account_id, sign_in_method) values ($1, 'wallet')").bind(&ref_acct).execute(db).await.unwrap();
+    for i in 0..7u32 {
+        let (who, w) = (acct(0xf100 + i), acct(0xf200 + i));
+        sqlx::query("insert into users (account_id, sign_in_method) values ($1, 'wallet')").bind(&who).execute(db).await.unwrap();
+        sqlx::query("insert into points_referrals (account, referrer, via) values ($1, $2, 'link')").bind(&who).bind(&ref_acct).execute(db).await.unwrap();
+        sqlx::query("insert into agent_id_links (label, holder, wallet, agentic) values ($1, $2, $3, true)").bind(format!("r{i}")).bind(format!("user:{who}")).bind(&w).execute(db).await.unwrap();
+        sqlx::query("insert into points_members (wallet, tx, block) values ($1, $2, 3)").bind(&w).bind(format!("0xr{i}")).execute(db).await.unwrap();
+    }
+    points::award().await.unwrap();
+    let s = points::summary(&ref_acct).await.unwrap();
+    assert_eq!((s["referral"]["referred"].clone(), s["referral"]["rewarded"].clone(), s["referral"]["max"].clone()), (json!(7), json!(5), json!(5)));
+    assert_eq!(total(&ref_acct).await, 5 * 50);
 }
 
 #[test]
