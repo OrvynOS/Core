@@ -47,7 +47,7 @@ pub const BSC: EvmChain = EvmChain {
     key: "bsc",
     label: "BNB Chain",
     chain_id: 56,
-    default_rpc: "https://56.rpc.thirdweb.com",
+    default_rpc: "https://bsc.api.pocket.network",
     kyber: "bsc",
     dexscreener: "bsc",
     geckoterminal: "bsc",
@@ -161,15 +161,16 @@ pub fn bsc() -> DynProvider {
     provider("bsc").expect("bsc")
 }
 
-/// A BNB Chain client for event logs (eth_getLogs). BNB Chain's own public nodes (bsc-dataseed)
-/// refuse eth_getLogs ("limit exceeded", for any range), so logs come from BSC_LOGS_RPC_URL, or
-/// PublicNode when the main RPC is bsc-dataseed.
+/// A BNB Chain client for event logs (eth_getLogs): BSC_LOGS_RPC_URL, else PublicNode when the main
+/// RPC is one that's poor at logs, else the main RPC. BNB Chain's own public nodes (bsc-dataseed)
+/// refuse eth_getLogs for any range, and Pocket's nodes differ (some allow only 500 blocks), while
+/// PublicNode takes 5,000-block ranges reliably.
 pub fn bsc_logs() -> DynProvider {
     static LOGS: OnceLock<DynProvider> = OnceLock::new();
     LOGS.get_or_init(|| {
         let main = rpc_url("bsc");
         let url = std::env::var("BSC_LOGS_RPC_URL").ok().filter(|v| !v.trim().is_empty()).unwrap_or_else(|| {
-            if main.contains("bsc-dataseed") || main.is_empty() { "https://bsc-rpc.publicnode.com".to_string() } else { main.clone() }
+            if main.contains("bsc-dataseed") || main.contains("pocket.network") || main.is_empty() { "https://bsc-rpc.publicnode.com".to_string() } else { main.clone() }
         });
         ProviderBuilder::new().connect_http(url.trim().parse().expect("BSC logs RPC URL")).erased()
     })

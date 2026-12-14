@@ -410,7 +410,7 @@ pub async fn funded_to(provider: Address, from: u64, to: u64) -> Result<Vec<u64>
         .topic3(provider.into_word())
         .from_block(from)
         .to_block(to);
-    let logs = evm::bsc().get_logs(&filter).await.map_err(rpc_error)?;
+    let logs = evm::bsc_logs().get_logs(&filter).await.map_err(rpc_error)?;
     let mut ids: Vec<u64> = logs.iter().filter_map(|l| AgenticCommerce::JobFunded::decode_log_data(l.data()).ok()).map(|e| u64_of(e.jobId)).collect();
     ids.sort_unstable();
     ids.dedup();
@@ -706,9 +706,24 @@ pub async fn delivery(job_id: u64) -> Result<Option<(Value, bool)>> {
         return Ok(None);
     }
     // the submit transaction carries the URL in its optParams
-    let filter = Filter::new().address(d.commerce).event_signature(AgenticCommerce::JobSubmitted::SIGNATURE_HASH).topic1(U256::from(job_id)).from_block(head_block().await?.saturating_sub(400_000));
-    let logs = evm::bsc().get_logs(&filter).await.map_err(rpc_error)?;
-    let Some(tx) = logs.last().and_then(|l| l.transaction_hash) else { return Ok(None) };
+    // newest first, 5,000 blocks at a time (RPCs cap a getLogs range), back up to 400,000 blocks
+    let head = head_block().await?;
+    let floor = head.saturating_sub(400_000);
+    let (mut to, mut found) = (head, None);
+    loop {
+        let from = to.saturating_sub(4_999).max(floor);
+        let filter = Filter::new().address(d.commerce).event_signature(AgenticCommerce::JobSubmitted::SIGNATURE_HASH).topic1(U256::from(job_id)).from_block(from).to_block(to);
+        let logs = evm::bsc_logs().get_logs(&filter).await.map_err(rpc_error)?;
+        if let Some(h) = logs.last().and_then(|l| l.transaction_hash) {
+            found = Some(h);
+            break;
+        }
+        if from <= floor {
+            break;
+        }
+        to = from - 1;
+    }
+    let Some(tx) = found else { return Ok(None) };
     let t = evm::bsc().get_transaction_by_hash(tx).await.map_err(rpc_error)?.ok_or_else(|| Error::internal("submit transaction not found"))?;
     use alloy::consensus::Transaction as _;
     let call = AgenticCommerce::submitCall::abi_decode(t.inner.input()).map_err(|_| Error::internal("not a submit call"))?;

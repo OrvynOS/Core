@@ -239,6 +239,7 @@ const CHUNK: u64 = 5_000;
 /// Read the pool's events (incrementally, cached per process) into its two trees.
 pub async fn pool_view(pool: Address) -> Result<PoolView> {
     let p = evm::bsc();
+    let logs_p = evm::bsc_logs();
     let cached = CACHE.lock().unwrap().get(&pool).cloned();
     let head = p.get_block_number().await.map_err(rpc_error)?;
     let start = match &cached {
@@ -258,9 +259,9 @@ pub async fn pool_view(pool: Address) -> Result<PoolView> {
         let to = (from + CHUNK - 1).min(head);
         let filter = |sig| Filter::new().address(pool).event_signature(sig).from_block(from).to_block(to);
         let (commitments, nullifiers, keys) = (
-            p.get_logs(&filter(ShieldedPool::NewCommitment::SIGNATURE_HASH)).await.map_err(rpc_error)?,
-            p.get_logs(&filter(ShieldedPool::NewNullifier::SIGNATURE_HASH)).await.map_err(rpc_error)?,
-            p.get_logs(&filter(ShieldedPool::KeyRegistered::SIGNATURE_HASH)).await.map_err(rpc_error)?,
+            logs_p.get_logs(&filter(ShieldedPool::NewCommitment::SIGNATURE_HASH)).await.map_err(rpc_error)?,
+            logs_p.get_logs(&filter(ShieldedPool::NewNullifier::SIGNATURE_HASH)).await.map_err(rpc_error)?,
+            logs_p.get_logs(&filter(ShieldedPool::KeyRegistered::SIGNATURE_HASH)).await.map_err(rpc_error)?,
         );
         let mut leaves: Vec<(usize, U256, String)> = commitments
             .iter()

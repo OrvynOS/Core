@@ -54,7 +54,7 @@ impl ToolError {
 pub type Res<T> = std::result::Result<T, ToolError>;
 
 pub fn rpc_url() -> String {
-    ["EVM_RPC_BSC", "BSC_RPC_URL"].iter().find_map(|k| std::env::var(k).ok().filter(|v| !v.is_empty())).unwrap_or_else(|| "https://bsc-dataseed.bnbchain.org".into())
+    ["EVM_RPC_BSC", "BSC_RPC_URL"].iter().find_map(|k| std::env::var(k).ok().filter(|v| !v.is_empty())).unwrap_or_else(|| "https://bsc.api.pocket.network".into())
 }
 
 pub fn bsc() -> DynProvider {
