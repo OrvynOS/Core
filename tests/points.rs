@@ -115,6 +115,11 @@ async fn points_for_activity_joins_and_referrals() {
     let (ra, rb) = (points::summary(&ann).await.unwrap()["rank"].as_i64().unwrap(), points::summary(&bob).await.unwrap()["rank"].as_i64().unwrap());
     assert_eq!(rb - ra, 2, "the same ranks as the leaderboard");
 
+    // the public feed shows her join on chain, by her Orvyn ID, with its transaction
+    let feed = orvyn_core::activity::recent(50).await.unwrap();
+    assert!(feed["events"].as_array().unwrap().iter().any(|e| e["kind"] == "join" && e["who"] == "ann.ai" && e["tx"] == "0x1"), "{feed}");
+    assert!(feed["events"].as_array().unwrap().iter().any(|e| e["kind"] == "checkin" && e["tx"] == "0x3"));
+
     // "Start here" pays 1 USDT once it's all done: Ann has her Agent ID, joined, points on chain and a
     // qualified invite, but not X yet
     points::record_starters().await.unwrap();

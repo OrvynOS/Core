@@ -3,6 +3,7 @@
 //! TypeScript backend wrote reads as it is (tests/vectors hold that core's outputs).
 
 pub mod accounts;
+pub mod activity;
 pub mod agent_id_bind;
 pub mod agent_id_proof;
 pub mod agent_telegram;
